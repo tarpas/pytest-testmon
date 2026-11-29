@@ -35,13 +35,11 @@ def connection_options(connection):
 
 
 def check_fingerprint_db(
-    files_methods_checksums, file_name, fingerprint: ChangedFileData
-):  # filename name method_checksums id failed
-    if file_name in files_methods_checksums and files_methods_checksums[file_name]:
-        if set(fingerprint) - set(files_methods_checksums[file_name]):
-            return False
-        return True
-    return False
+    files_methods_checksums: dict[str, frozenset], file_name, fingerprint
+) -> bool:
+    """Whether the current version of `file_name` still has every block of `fingerprint`."""
+    checksums = files_methods_checksums.get(file_name)
+    return bool(checksums) and checksums.issuperset(fingerprint)
 
 
 def check_data_version(connection, datafile, data_version):
@@ -507,7 +505,14 @@ class DB:  # pylint: disable=too-many-public-methods
                 ],
             )
 
-            results = []
+            # One set per changed file, built once: building it for each test again is
+            # quadratic for a file with many tests (issue #292).
+            files_checksums = {
+                file: frozenset(mhashes)
+                for file, mhashes in files_mhashes.items()
+                if mhashes
+            }
+            method_misses = []
             for row in self.con.execute(
                 f"""
                 SELECT
@@ -526,18 +531,12 @@ class DB:  # pylint: disable=too-many-public-methods
                 """,
                 [exec_id, exec_id],
             ):
-                results.append(
-                    [
-                        row["filename"],
-                        row["test_name"],
-                        blob_to_checksums(row["method_checksums"]),
-                    ]
-                )
-
-            method_misses = []
-            for result in results:
-                if not check_fingerprint_db(files_mhashes, result[0], result[2]):
-                    method_misses.append(result[1])
+                if not check_fingerprint_db(
+                    files_checksums,
+                    row["filename"],
+                    blob_to_checksums(row["method_checksums"]),
+                ):
+                    method_misses.append(row["test_name"])
 
             failing_tests = [
                 row["test_name"]
