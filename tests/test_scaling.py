@@ -4,6 +4,7 @@ Wall-clock assertions are flaky, so these tests count how many times the work
 that grows with the size of the file is repeated.
 """
 
+from testmon.process_code import Module, create_fingerprint
 from testmon import pytest_testmon
 from tests.test_core import FINGERPRINT1, CoreTestmonDataForTest
 
@@ -32,6 +33,18 @@ def test_determine_tests_does_not_walk_a_changed_file_per_test(testdir):
 
     assert tests["affected"] == []
     assert mhashes.walks < TESTS
+
+
+def test_create_fingerprint_does_not_walk_all_blocks_per_test():
+    module = Module(
+        source_code="".join(f"def f{i}():\n    return {i}\n" for i in range(TESTS))
+    )
+    blocks = module._blocks = CountedList(module.blocks)
+
+    fingerprints = [create_fingerprint(module, {1, 2 * i + 2}) for i in range(TESTS)]
+
+    assert len({tuple(fingerprint) for fingerprint in fingerprints}) == TESTS
+    assert blocks.walks < TESTS
 
 
 def test_selection_sent_to_xdist_worker_is_looked_up_in_sets():
