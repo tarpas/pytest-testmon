@@ -64,10 +64,18 @@ class Block:
         self.end = end
         self.name = name
         self.code = code
+        self._crc = None
 
     @property
     def checksum(self):
         return self.code
+
+    @property
+    def crc(self):
+        """Computed once: the module-level block of a big file is long and in every fingerprint."""
+        if self._crc is None:
+            self._crc = methods_to_checksums([self.code])[0]
+        return self._crc
 
     def __repr__(self):
         return f"{self.start}-{self.end} h: {self.checksum}, n:{self.name}, repr:{self.code}"
@@ -124,6 +132,7 @@ class Module:
         self.filename = filename
         self.rootdir = rootdir
         self._blocks = None
+        self._blocks_by_line = None
         self.counter = 0
         self.mtime = mtime
         self._source_code = (
@@ -212,6 +221,22 @@ class Module:
         return self._blocks
 
     @property
+    def blocks_by_line(self):
+        """Blocks in the order of their start, and for each line the indexes of those containing it.
+
+        Built once per module: a fingerprint then costs its covered lines, not all blocks
+        of the file. Blocks nest only as deep as functions do, so the index stays small.
+        """
+        if self._blocks_by_line is None:
+            blocks = sorted(self.blocks, key=lambda block: block.start)
+            by_line = {}
+            for index, block in enumerate(blocks):
+                for line in range(block.start, block.end + 1):
+                    by_line.setdefault(line, []).append(index)
+            self._blocks_by_line = blocks, by_line
+        return self._blocks_by_line
+
+    @property
     def source_code(self):
         if self._source_code is None:
             self._source_code = read_source_sha(Path(self.rootdir) / self.filename)[0]
@@ -296,18 +321,9 @@ def create_fingerprint_source(source_code, lines, ext="py"):
 
 
 def create_fingerprint(module, covered_lines) -> [int]:
-    blocks: [Block] = module.blocks
-    method_reprs = []
-    line_index = 0
-    sorted_lines = sorted(covered_lines)
-
-    for current_block in sorted(blocks, key=lambda x: x.start):
-        try:
-            while sorted_lines[line_index] < current_block.start:
-                line_index += 1
-            if sorted_lines[line_index] <= current_block.end:
-                method_reprs.append(current_block.code)
-        except IndexError:
-            break
-
-    return methods_to_checksums(method_reprs)
+    """Checksums of the blocks which have a covered line, in the order of their start."""
+    blocks, by_line = module.blocks_by_line
+    hit = set()
+    for line in covered_lines:
+        hit.update(by_line.get(line, ()))
+    return [blocks[index].crc for index in sorted(hit)]

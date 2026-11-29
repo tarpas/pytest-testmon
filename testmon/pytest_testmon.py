@@ -469,8 +469,8 @@ class TestmonXdistSync:
                 "TestmonSelect"
             )
             self._selection = {
-                "deselected_files": select.deselected_files,
-                "deselected_tests": select.deselected_tests,
+                "deselected_files": list(select.deselected_files),
+                "deselected_tests": list(select.deselected_tests),
                 "avg_durations": dict(select.avg_durations),
             }
         node.workerinput["testmon_exec_id"] = node.config.testmon_data.exec_id
@@ -508,23 +508,18 @@ class TestmonSelect:
         self._interrupted = False
         self._avg_durations = None
 
+        # Sets: both are looked up once per collected file or test (issue #292).
         if selection is not None:
-            self.deselected_files = selection["deselected_files"]
-            self.deselected_tests = selection["deselected_tests"]
+            self.deselected_files = set(selection["deselected_files"])
+            self.deselected_tests = set(selection["deselected_tests"])
             self._avg_durations = defaultdict(int, selection["avg_durations"])
             return
 
         failing_test_names = testmon_data.failed_test_names
         failing_files = {home_file(test_name) for test_name in failing_test_names}
 
-        self.deselected_files = [
-            file for file in testmon_data.stable_files if file not in failing_files
-        ]
-        self.deselected_tests = [
-            test_name
-            for test_name in testmon_data.stable_test_names
-            if test_name not in failing_test_names
-        ]
+        self.deselected_files = testmon_data.stable_files - failing_files
+        self.deselected_tests = testmon_data.stable_test_names - failing_test_names
 
     @property
     def avg_durations(self):
