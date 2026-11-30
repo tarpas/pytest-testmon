@@ -8,7 +8,7 @@ from functools import lru_cache
 from testmon.common import TestExecutions
 from testmon.process_code import blob_to_checksums, checksums_to_blob
 
-DATA_VERSION = 15
+DATA_VERSION = 16
 
 ChangedFileData = namedtuple(
     "ChangedFileData", "filename name method_checksums id failed"
@@ -92,6 +92,38 @@ class DB:  # pylint: disable=too-many-public-methods
     def _test_execution_fk_table(self) -> str:
         return "environment"
 
+    # A test is linked to its fingerprints directly (test_execution_file_fp) and
+    # through its dependency set, which many tests share (import dependencies).
+    # Queries over the links run once per source: (tables, join condition), with
+    # the aliases te, te_ffp and f.
+    DIRECT_LINKS = (
+        "test_execution_file_fp te_ffp",
+        "te.id = te_ffp.test_execution_id AND te_ffp.fingerprint_id = f.id",
+    )
+    SET_LINKS = (
+        "test_execution_dependency_set te_ds, dependency_set_file_fp te_ffp",
+        "te.id = te_ds.test_execution_id AND "
+        "te_ds.dependency_set_id = te_ffp.dependency_set_id AND "
+        "te_ffp.fingerprint_id = f.id",
+    )
+
+    def _link_sources(self):
+        return (self.DIRECT_LINKS, self.SET_LINKS)
+
+    def _link_tables(self):
+        """The tables that link a test to its dependencies."""
+        if self.SET_LINKS in self._link_sources():
+            return ("test_execution_file_fp", "test_execution_dependency_set")
+        return ("test_execution_file_fp",)
+
+    def _select_links(self, con, query, parameters):
+        """Rows of `query` over every link source; it has the placeholders
+        {link_tables} and {link_on}."""
+        for link_tables, link_on in self._link_sources():
+            yield from con.execute(
+                query.format(link_tables=link_tables, link_on=link_on), parameters
+            )
+
     def update_mtimes(self, new_mtimes):
         with self.con as con:
             con.executemany(
@@ -105,10 +137,18 @@ class DB:  # pylint: disable=too-many-public-methods
             self.vacuum_file_fp(con)
 
     def vacuum_file_fp(self, con):
+        # Members go with their set (ON DELETE CASCADE).
+        con.execute(
+            """ DELETE FROM dependency_set
+                WHERE id NOT IN (
+                    SELECT dependency_set_id FROM test_execution_dependency_set) """
+        )
         con.execute(
             """ DELETE FROM file_fp
                 WHERE id NOT IN (
-                    SELECT DISTINCT fingerprint_id FROM test_execution_file_fp) """
+                    SELECT fingerprint_id FROM test_execution_file_fp)
+                AND id NOT IN (
+                    SELECT fingerprint_id FROM dependency_set_file_fp) """
         )
 
     def fetch_current_run_stats(self, exec_id):
@@ -243,17 +283,53 @@ class DB:  # pylint: disable=too-many-public-methods
         )
         return cursor.lastrowid
 
-    def insert_test_file_fps(self, tests_deps_n_outcomes: TestExecutions, exec_id=None):
+    def _fetch_or_create_dependency_sets(self, cursor, dependency_sets):
+        """{digest: id} of the sets, creating the ones not stored yet."""
+        ids = {}
+        for digest, records in dependency_sets.items():
+            row = cursor.execute(
+                "SELECT id FROM dependency_set WHERE digest = ?", (digest,)
+            ).fetchone()
+            if row:
+                ids[digest] = row[0]
+                continue
+            cursor.execute("INSERT INTO dependency_set (digest) VALUES (?)", (digest,))
+            ids[digest] = set_id = cursor.lastrowid
+            cursor.executemany(
+                "INSERT OR IGNORE INTO dependency_set_file_fp VALUES (?, ?)",
+                [
+                    (
+                        set_id,
+                        self.fetch_or_create_file_fp(
+                            record["filename"],
+                            record["fsha"],
+                            checksums_to_blob(record["method_checksums"]),
+                        ),
+                    )
+                    for record in records
+                ],
+            )
+        return ids
+
+    def insert_test_file_fps(
+        self, tests_deps_n_outcomes: TestExecutions, exec_id=None, dependency_sets=None
+    ):
+        """dependency_sets: {digest: [dependency records]}; a test refers to one
+        with deps_n_outcomes["dependency_set"] = digest."""
         assert exec_id
         with self.con as con:
             cursor = con.cursor()
-
-            cursor.executemany(
-                f"DELETE FROM test_execution_file_fp "
-                f"WHERE test_execution_id in "
-                f"      (SELECT id FROM test_execution WHERE {self._test_execution_fk_column()}=? AND test_name=?)",
-                [(exec_id, test_name) for test_name in tests_deps_n_outcomes],
+            set_ids = self._fetch_or_create_dependency_sets(
+                cursor, dependency_sets or {}
             )
+
+            for table in self._link_tables():
+                cursor.executemany(
+                    f"DELETE FROM {table} "
+                    f"WHERE test_execution_id in "
+                    f"      (SELECT id FROM test_execution WHERE {self._test_execution_fk_column()}=? AND test_name=?)",
+                    [(exec_id, test_name) for test_name in tests_deps_n_outcomes],
+                )
 
             cursor.executemany(
                 f"DELETE FROM test_execution WHERE {self._test_execution_fk_column()}=? AND test_name=?",
@@ -261,6 +337,7 @@ class DB:  # pylint: disable=too-many-public-methods
             )
 
             test_execution_file_fps = []
+            test_execution_sets = []
             for test_name, deps_n_outcomes in tests_deps_n_outcomes.items():
                 te_id = self._insert_test_execution(
                     con,
@@ -271,6 +348,10 @@ class DB:  # pylint: disable=too-many-public-methods
                     deps_n_outcomes.get("forced", None),
                 )
 
+                if deps_n_outcomes.get("dependency_set"):
+                    test_execution_sets.append(
+                        (te_id, set_ids[deps_n_outcomes["dependency_set"]])
+                    )
                 fingerprints = deps_n_outcomes["deps"]
                 files_fshas = set()
                 for record in fingerprints:
@@ -282,6 +363,11 @@ class DB:  # pylint: disable=too-many-public-methods
 
                     test_execution_file_fps.append((te_id, fingerprint_id))
                     files_fshas.add((record["filename"], record["fsha"]))
+            if test_execution_sets:
+                cursor.executemany(
+                    "INSERT INTO test_execution_dependency_set VALUES (?, ?)",
+                    test_execution_sets,
+                )
             if test_execution_file_fps:
                 cursor.executemany(
                     "INSERT INTO test_execution_file_fp VALUES (?, ?)",
@@ -404,6 +490,32 @@ class DB:  # pylint: disable=too-many-public-methods
                 CREATE UNIQUE INDEX sefch_suite_id_filename_sha ON suite_execution_file_fsha(suite_execution_id, filename, fsha);
             """
 
+    def _create_dependency_set_statement(self) -> str:
+        return """
+            -- A set of fingerprints shared by many tests: the modules a test
+            -- imports without executing a line there depend on the files it
+            -- executed, so few distinct sets exist. digest identifies the content.
+            CREATE TABLE dependency_set (
+                id INTEGER PRIMARY KEY,
+                digest TEXT UNIQUE
+            );
+            CREATE TABLE dependency_set_file_fp (
+                dependency_set_id INTEGER,
+                fingerprint_id INTEGER,
+                PRIMARY KEY (dependency_set_id, fingerprint_id),
+                FOREIGN KEY(dependency_set_id) REFERENCES dependency_set(id) ON DELETE CASCADE,
+                FOREIGN KEY(fingerprint_id) REFERENCES file_fp(id)
+            ) WITHOUT ROWID;
+            CREATE INDEX dependency_set_file_fp_fingerprint_id ON dependency_set_file_fp (fingerprint_id);
+            CREATE TABLE test_execution_dependency_set (
+                test_execution_id INTEGER PRIMARY KEY,
+                dependency_set_id INTEGER,
+                FOREIGN KEY(test_execution_id) REFERENCES test_execution(id) ON DELETE CASCADE,
+                FOREIGN KEY(dependency_set_id) REFERENCES dependency_set(id)
+            );
+            CREATE INDEX test_execution_dependency_set_id ON test_execution_dependency_set (dependency_set_id);
+            """
+
     def init_tables(self):
         connection = self.con
 
@@ -414,6 +526,7 @@ class DB:  # pylint: disable=too-many-public-methods
             + self._create_temp_tables_statement()
             + self._create_file_fp_statement()
             + self._create_test_execution_ffp_statement()
+            + self._create_dependency_set_statement()
         )
 
         connection.execute(f"PRAGMA user_version = {self.version_compatibility()}")
@@ -421,7 +534,8 @@ class DB:  # pylint: disable=too-many-public-methods
     def fetch_changed_file_data(self, changed_fingerprints, exec_id) -> []:
         in_clause_questionsmarks = ", ".join("?" * len(changed_fingerprints))
         result = []
-        for row in self.con.execute(
+        for row in self._select_links(
+            self.con,
             f"""
             SELECT
                 f.filename,
@@ -430,11 +544,10 @@ class DB:  # pylint: disable=too-many-public-methods
                 f.id,
                 te.failed,
                 te.duration
-            FROM test_execution te, test_execution_file_fp te_ffp, file_fp f
+            FROM test_execution te, {{link_tables}}, file_fp f
             WHERE
                 te.{self._test_execution_fk_column()} = ? AND
-                te.id = te_ffp.test_execution_id AND
-                te_ffp.fingerprint_id = f.id AND
+                {{link_on}} AND
                 f.id IN ({in_clause_questionsmarks})
             """,
             [
@@ -467,24 +580,24 @@ class DB:  # pylint: disable=too-many-public-methods
             return self._fetch_unknown_files_from_one_v(con, exec_id, exec_id)
 
     def _fetch_unknown_files_from_one_v(self, con, exec_id, files_shas_id):
-        result = []
-        for row in con.execute(
+        result = {}
+        for row in self._select_links(
+            con,
             f"""
                 SELECT DISTINCT
                     f.filename
-                FROM test_execution te, test_execution_file_fp te_ffp, file_fp f
+                FROM test_execution te, {{link_tables}}, file_fp f
                 LEFT OUTER JOIN changed_files_fshas chff
                 ON f.filename = chff.filename and f.fsha = chff.fsha AND chff.exec_id = :files_shas_id
                 WHERE
                     te.{self._test_execution_fk_column()} = :exec_id AND
-                    te.id = te_ffp.test_execution_id AND
-                    te_ffp.fingerprint_id = f.id AND
+                    {{link_on}} AND
                     (f.fsha IS NULL OR chff.fsha IS NULL)
                 """,
             {"files_shas_id": files_shas_id, "exec_id": exec_id},
         ):
-            result.append(row["filename"])
-        return result
+            result[row["filename"]] = None
+        return list(result)
 
     def delete_filenames(self, con):
         con.execute("DELETE FROM changed_files_mhashes")
@@ -513,7 +626,8 @@ class DB:  # pylint: disable=too-many-public-methods
                 if mhashes
             }
             method_misses = []
-            for row in self.con.execute(
+            for row in self._select_links(
+                self.con,
                 f"""
                 SELECT
                     f.filename,
@@ -521,12 +635,11 @@ class DB:  # pylint: disable=too-many-public-methods
                     f.method_checksums,
                     te.failed,
                     te.duration
-                FROM test_execution te, test_execution_file_fp te_ffp, file_fp f, changed_files_mhashes chfm
+                FROM test_execution te, {{link_tables}}, file_fp f, changed_files_mhashes chfm
                 WHERE
                     chfm.exec_id = ? AND
                     te.{self._test_execution_fk_column()} = ? AND
-                    te.id = te_ffp.test_execution_id AND
-                    te_ffp.fingerprint_id = f.id AND
+                    {{link_on}} AND
                     chfm.filename = f.filename
                 """,
                 [exec_id, exec_id],
@@ -557,15 +670,16 @@ class DB:  # pylint: disable=too-many-public-methods
 
     def delete_test_executions(self, test_names, exec_id):
         with self.con as con:
-            con.executemany(
-                f"""
-                DELETE
-                FROM test_execution_file_fp
-                WHERE test_execution_id IN
-                    (SELECT id FROM test_execution WHERE {self._test_execution_fk_column()} = ? AND test_name = ?)
-                    """,
-                [(exec_id, test_name) for test_name in test_names],
-            )
+            for table in self._link_tables():
+                con.executemany(
+                    f"""
+                    DELETE
+                    FROM {table}
+                    WHERE test_execution_id IN
+                        (SELECT id FROM test_execution WHERE {self._test_execution_fk_column()} = ? AND test_name = ?)
+                        """,
+                    [(exec_id, test_name) for test_name in test_names],
+                )
             con.executemany(
                 f"""
                 DELETE
@@ -590,21 +704,21 @@ class DB:  # pylint: disable=too-many-public-methods
         }
 
     def filenames(self, exec_id):
-        cursor = self.con.execute(
+        rows = self._select_links(
+            self.con,
             f"""
             SELECT DISTINCT
                 f.filename
             FROM
-                file_fp f, test_execution_file_fp te_ffp, test_execution te
+                file_fp f, {{link_tables}}, test_execution te
             WHERE
-                te.id = te_ffp.test_execution_id AND
-                te_ffp.fingerprint_id = f.id AND
+                {{link_on}} AND
                 te.{self._test_execution_fk_column()} = ?
                 """,
             (exec_id,),
         )
 
-        return [row[0] for row in cursor]
+        return list(dict.fromkeys(row[0] for row in rows))
 
     # TODO unify with filenames? Restrict not to go into ancient history, but not miss combinations?
     def all_filenames(self):
@@ -620,7 +734,8 @@ class DB:  # pylint: disable=too-many-public-methods
         return [row[0] for row in cursor]
 
     def filenames_fingerprints(self, exec_id):
-        cursor = self.con.execute(
+        rows = self._select_links(
+            self.con,
             f"""
             SELECT DISTINCT
                 f.filename,
@@ -629,18 +744,22 @@ class DB:  # pylint: disable=too-many-public-methods
                 f.id as fingerprint_id,
                 sum(failed)
             FROM
-                test_execution te, test_execution_file_fp te_ffp, file_fp f
+                test_execution te, {{link_tables}}, file_fp f
             WHERE
-                te.id = te_ffp.test_execution_id AND
-                te_ffp.fingerprint_id = f.id AND
+                {{link_on}} AND
                 {self._test_execution_fk_column()} = ?
             GROUP BY
                 f.filename, f.mtime, f.fsha, f.id
             """,
             (exec_id,),
         )
-
-        return [dict(row) for row in cursor]
+        fingerprints = {}
+        for row in rows:
+            if row["fingerprint_id"] in fingerprints:
+                fingerprints[row["fingerprint_id"]]["sum(failed)"] += row["sum(failed)"]
+            else:
+                fingerprints[row["fingerprint_id"]] = dict(row)
+        return list(fingerprints.values())
 
     def fetch_or_create_environment(
         self, environment_name, system_packages, python_version
@@ -722,4 +841,6 @@ class DB:  # pylint: disable=too-many-public-methods
             "exec_id": exec_id,
             "filenames": self.all_filenames(),
             "packages_changed": packages_changed,
+            # insert_test_file_fps accepts dependency_sets
+            "dependency_sets": True,
         }
