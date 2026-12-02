@@ -13,7 +13,7 @@ SHA_B = "fedcba9876543210fedcba9876543210fedcba98"
 
 def over_xmlrpc(message):
     """As the other side gets it; with use_builtin_types or with xmlrpc.client.Binary."""
-    body = xmlrpc.client.dumps((message,), "select", allow_none=True)
+    body = xmlrpc.client.dumps((message,), "plan", allow_none=True)
     return xmlrpc.client.loads(body)[0][0]
 
 
@@ -128,7 +128,8 @@ def test_question():
             blocks={"a.py": [1, -2, 3], "test_a.py": None},
             budget=7.5,
             client="3.0.0",
-            listed={"test_a.py"},
+            collect={"test_a.py"},
+            run="0123456789abcdef",
         )
     )
 
@@ -140,32 +141,53 @@ def test_question():
         for path, checksums in codec.blocks_from(question, prefix="block_").items()
     } == {"a.py": [1, -2, 3], "test_a.py": []}
     assert question["budget_ms"] == 7500
-    assert codec.unpack_strings(question["list"]) == ["test_a.py"]
+    assert codec.unpack_strings(question["collect"]) == ["test_a.py"]
+    assert question["run"] == "0123456789abcdef"
 
 
-def test_verdict():
-    files = checkout(a=SHA_A, test_a=SHA_A, test_b=SHA_A, test_c=SHA_A, test_d=SHA_A)
+def test_plan():
+    files = checkout(
+        a=SHA_A, test_a=SHA_A, test_b=SHA_A, test_c=SHA_A, test_d=SHA_A, test_e=SHA_A
+    )
     paths = sorted(files)
     statuses = bytearray(len(paths))
     statuses[paths.index("a.py")] = codec.BLOCKS_WANTED | codec.BLOCKS_NEEDED
-    statuses[paths.index("test_a.py")] = codec.SOME_TO_RUN
-    statuses[paths.index("test_b.py")] = codec.ALL_STABLE | codec.BLOCKS_WANTED
-    statuses[paths.index("test_c.py")] = codec.ALL_TO_RUN
-    listed = {
+    statuses[paths.index("test_a.py")] = codec.COLLECT
+    statuses[paths.index("test_b.py")] = codec.SKIP | codec.BLOCKS_WANTED
+    statuses[paths.index("test_c.py")] = codec.RUN_ALL
+    statuses[paths.index("test_d.py")] = codec.COLLECT
+    statuses[paths.index("test_e.py")] = codec.COLLECT
+    named = {
         paths.index("test_a.py"): [
-            ("test_a.py::test_1", codec.STABLE, 0.5),
             ("test_a.py::TestA::test_2[a-1]", codec.NOT_JUDGED, None),
             ("test_a.py::test_3", codec.FAILED, 2.0),
-        ]
+        ],
+        # The store does not know the tests of this version of test_e.py: it names
+        # the stable one as well, and expects nothing.
+        paths.index("test_e.py"): [
+            ("test_e.py::test_5", codec.STABLE, 1.5),
+            ("test_e.py::test_6", codec.AFFECTED, 0.5),
+        ],
+    }
+    expected = {
+        paths.index("test_a.py"): codec.names_digest(
+            "test_a.py", ["test_a.py::test_1"]
+        ),
+        # Nothing to run in test_d.py, but it is collected: what to deselect there.
+        paths.index("test_d.py"): codec.names_digest(
+            "test_d.py", ["test_d.py::test_4"]
+        ),
     }
 
-    verdict = codec.verdict_from(
+    plan = codec.plan_from(
         over_xmlrpc(
-            codec.verdict_columns(
+            codec.plan_columns(
                 statuses,
-                listed,
+                named,
+                expected,
                 paths=paths,
                 missing=codec.pack_strings(["templates/a.html"]),
+                challenge=b"\x01" * 8,
                 known_tests=7,
                 stable_tests=4,
                 known_seconds=9.5,
@@ -179,32 +201,100 @@ def test_verdict():
         files,
     )
 
-    assert verdict.files == {
-        "test_a.py": codec.SOME_TO_RUN,
-        "test_b.py": codec.ALL_STABLE,
-        "test_c.py": codec.ALL_TO_RUN,
+    assert plan.files == {
+        "test_a.py": codec.COLLECT,
+        "test_b.py": codec.SKIP,
+        "test_c.py": codec.RUN_ALL,
+        "test_d.py": codec.COLLECT,
+        "test_e.py": codec.COLLECT,
     }
-    assert verdict.tests == {
-        "test_a.py::test_1": (codec.STABLE, 0.5),
+    assert plan.tests == {
         "test_a.py::TestA::test_2[a-1]": (codec.NOT_JUDGED, 0.0),
         "test_a.py::test_3": (codec.FAILED, 2.0),
+        "test_e.py::test_6": (codec.AFFECTED, 0.5),
     }
-    assert (verdict.wanted, verdict.needed) == ({"a.py", "test_b.py"}, {"a.py"})
-    assert verdict.missing == {"templates/a.html"}
-    assert not verdict.complete
-    assert (verdict.known_tests, verdict.stable_tests) == (7, 4)
-    assert (verdict.known_seconds, verdict.stable_seconds) == (9.5, 3.25)
-    assert verdict.known_files == 3
-    assert verdict.settings == {"last_survey_notification_date": "2026-12-02"}
-    assert verdict.as_of == 41
+    assert plan.deselect == {"test_e.py::test_5": 1.5}
+    assert plan.expected == {
+        "test_a.py": codec.names_digest("test_a.py", ["test_a.py::test_1"]),
+        "test_d.py": codec.names_digest("test_d.py", ["test_d.py::test_4"]),
+    }
+    assert plan.stable is None  # this store does not name them
+    assert (plan.wanted, plan.needed) == ({"a.py", "test_b.py"}, {"a.py"})
+    assert plan.missing == {"templates/a.html"}
+    assert not plan.complete and plan.challenge == b"\x01" * 8
+    assert (plan.known_tests, plan.stable_tests) == (7, 4)
+    assert (plan.known_seconds, plan.stable_seconds) == (9.5, 3.25)
+    assert plan.known_files == 3
+    assert plan.settings == {"last_survey_notification_date": "2026-12-02"}
+    assert plan.as_of == 41
 
 
-def test_verdict_is_about_the_checkout_of_the_question():
+def test_plan_is_about_the_checkout_of_the_question():
     files = checkout(a=SHA_A, b=SHA_A)
 
     with pytest.raises(ValueError):
-        codec.verdict_from(codec.verdict_columns(bytes(1), {}, paths=["a.py"]), files)
-    assert codec.verdict_from({"unknown_base": True}, files).unknown_base
+        codec.plan_from(codec.plan_columns(bytes(1), {}, {}, paths=["a.py"]), files)
+    assert codec.plan_from({"unknown_base": True}, files).unknown_base
+    assert codec.plan_from({"unknown_challenge": True}, files).unknown_challenge
+
+
+def test_names_digest_is_of_the_set_of_tests():
+    names = ["test_a.py::test_2", "test_a.py::test_1", "test_a.py::test_[\n]"]
+
+    digest = codec.names_digest("test_a.py", names)
+
+    # Whatever the order, and without a name that cannot be sent.
+    assert digest == codec.names_digest("test_a.py", reversed(names[:2]))
+    assert digest != codec.names_digest("test_a.py", names[:1])
+    assert codec.names_digest("test_a.py", []) == codec.names_digest("test_b.py", [])
+    assert len(digest) == codec.HASH_BYTES
+
+
+def test_evidence_is_added_to_the_question():
+    base = checkout(a=SHA_A, b=SHA_A)
+    files = checkout(a=SHA_B, b=SHA_A)
+    question = over_xmlrpc(
+        codec.question_columns(
+            ("default", "3.13.1", ""), files, base=base, blocks={"a.py": [1]}
+        )
+    )
+    evidence = over_xmlrpc(
+        codec.evidence_columns(
+            files=checkout(data=SHA_B), blocks={"data.py": [7], "b.py": [2, 3]}
+        )
+    )
+
+    merged = over_xmlrpc(codec.supplied(question, evidence))
+
+    assert codec.checkout_from(merged, {codec.checkout_digest(base): base}.get) == {
+        **files,
+        **checkout(data=SHA_B),
+    }
+    assert {
+        path: list(checksums)
+        for path, checksums in codec.blocks_from(merged, prefix="block_").items()
+    } == {"a.py": [1], "b.py": [2, 3], "data.py": [7]}
+    assert merged["environment"] == "default"
+    assert codec.evidence_columns() == {}
+
+
+def test_plan_asks_for_evidence():
+    paths = ["a.py", "test_a.py"]
+    complete = codec.plan_columns(bytes(2), {}, {}, paths=paths)
+    needs_blocks = codec.plan_columns(
+        bytes([codec.BLOCKS_WANTED | codec.BLOCKS_NEEDED, 0]), {}, {}, paths=paths
+    )
+    misses_a_file = codec.plan_columns(
+        bytes(2), {}, {}, paths=paths, missing=codec.pack_strings(["b.py"])
+    )
+    only_wants = codec.plan_columns(
+        bytes([codec.BLOCKS_WANTED, 0]), {}, {}, paths=paths
+    )
+
+    assert [
+        codec.asks_for_evidence(over_xmlrpc(answer))
+        for answer in (complete, needs_blocks, misses_a_file, only_wants)
+    ] == [False, True, True, False]
 
 
 RECORD_A = {"filename": "a.py", "fsha": SHA_A, "method_checksums": [10, -11]}
@@ -280,12 +370,19 @@ def test_collected():
         "test_b.py": (["test_b.py::test_3"], False),
         "test_gone.py": ([], True),
     }
+    versions = {"tests/test_a.py": codec.version_key(SHA_A)}
 
-    fact = over_xmlrpc(codec.collected_fact(files))
+    fact = over_xmlrpc(codec.collected_fact(files, versions))
 
-    assert codec.collected_from(fact) == files
+    # With the version of the file the tests were collected from, where it is known.
+    assert codec.collected_from(fact) == {
+        path: (*found, versions.get(path)) for path, found in files.items()
+    }
     # A name travels without the path of its file.
     assert b"tests/test_a.py" not in codec.unpack(fact["names"])
+    assert codec.collected_from(over_xmlrpc(codec.collected_fact(files))) == {
+        path: (*found, None) for path, found in files.items()
+    }
 
 
 def test_blocks_fact_names_the_versions():

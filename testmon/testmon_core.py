@@ -37,7 +37,7 @@ from testmon.process_code import (
 )
 
 from testmon.common import DepsNOutcomes, TestExecutions
-from testmon.codec import ALL_STABLE, ALL_TO_RUN, FAILED, STABLE
+from testmon.codec import FAILED, RUN_ALL, SKIP
 from testmon.stores import (  # pylint: disable=unused-import
     REMOTE_ERRORS,
     CallsStore,
@@ -241,9 +241,9 @@ class RemoteDB:
 class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """The test results of a run: which tests it has to execute, and what it finds out.
 
-    It asks one store (`select`) and tells every receiver (`push`); see testmon/stores.py.
+    It asks one store (`plan`) and tells every receiver (`report`); see testmon/stores.py.
     The store is the local .testmondata or testmon.net; with testmon.net, .testmondata is
-    what the run continues with when no verdict comes, and a second receiver with --tmnet-mirror.
+    what the run continues with when no plan comes, and a second receiver with --tmnet-mirror.
     """
 
     __test__ = False
@@ -277,20 +277,24 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         self.failing_tests = None
         self.failed_test_names = None
         self.skip_files = set()  # test files with stable tests only: not collected
-        self.unlisted_files = (
-            set()
-        )  # those of them whose tests the verdict does not name
+        # Those of them whose tests the plan does not name: all their tests are stable.
+        self.unlisted_files = set()
+        # {test file: digest} of the files where only the named tests run, if the
+        # others are those the plan expects (codec.names_digest).
+        self.checked_files = {}
+        self.mismatched_files = set()  # those of them where pytest collected others
+        # What the collection hands over is not all of a file (an xdist controller).
+        self.partly_collected = False
         self.explicit_files = set()  # the files pytest was started for
         self.unchanged_files = 0
-        self.store = None  # answers `select`
+        self.store = None  # answers `plan`
         self.receivers = []  # get the facts
-        self.verdict = None
+        self.plan = None
         self._environment = None  # (name, python version, packages)
         self._metadata = {}
         self._connect = None
         self._url = None
         self._opened = False  # the receivers have the `run` fact
-        self._no_verdict = False
         self._executed = [0, 0.0]  # tests that had to run, and their seconds
         self._settings = {}
 
@@ -360,7 +364,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
 
     def _open_stores(self, mirror=False):
         """The store to ask and the receivers of the facts. .testmondata is opened here
-        (its execution is its environment); testmon.net is first reached by `select`."""
+        (its execution is its environment); testmon.net is first reached by `plan`."""
         if isinstance(self.db, RemoteDB):
             self.store = RemoteStore(
                 self.db.proxy,
@@ -401,7 +405,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             database.close()
 
     def _fall_back_to_local(self, exc):
-        """No verdict from testmon.net: the run continues with .testmondata. What it finds
+        """No plan from testmon.net: the run continues with .testmondata. What it finds
         out still goes to a testmon.net of protocol 2: every batch stands alone."""
         logger.error(
             "%r error when communicating with testmon.net. (falling back to"
@@ -411,7 +415,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         remote, mirrors = self.receivers[0], self.receivers[1:]
         local = mirrors[0] if mirrors else self._local_store()
         if isinstance(remote, RemoteStore):
-            remote.no_verdict()
+            remote.no_plan()
             self.receivers = [local, remote]
         else:
             self.receivers = [local]
@@ -477,12 +481,16 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         return self.db.all_test_executions(self.exec_id)
 
     def is_stable(self, test_name):
-        """The test need not run: it is listed as stable, or its file is stable as a
-        whole and the verdict does not list its tests."""
-        return (
-            test_name in self.stable_test_names
-            and test_name not in self.failed_test_names
-        ) or home_file(test_name) in self.unlisted_files
+        """The test need not run: the plan says so by its name, or by its file (a file that
+        is stable as a whole, or one where only the named tests run)."""
+        if test_name in self.stable_test_names:
+            return test_name not in self.failed_test_names
+        file = home_file(test_name)
+        return file in self.unlisted_files or (
+            file in self.checked_files
+            and file not in self.mismatched_files
+            and test_name not in self.plan.tests
+        )
 
     def get_tests_fingerprints(self, nodes_files_lines, reports) -> TestExecutions:
         test_executions_fingerprints = {}
@@ -514,24 +522,33 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         tests of their files (pytest was asked for some of them): then no test is forgotten.
 
         A known test that is not there any more is forgotten with the list of its file.
-        So are the tests of a file that was not collected at all, unless the file exists
-        and has stable tests: pytest may have been started for another path. Forgetting
-        only the affected tests of such a file would leave it with stable tests alone: it
-        would be skipped at collection from then on, and the forgotten tests would never
-        run with the change that affected them.
+        Where the tests are known by name (.testmondata), so are the tests of a file that
+        was not collected at all, unless the file exists and has stable tests: pytest may
+        have been started for another path. Forgetting only the affected tests of such a
+        file would leave it with stable tests alone: it would be skipped at collection
+        from then on, and the forgotten tests would never run with the change that
+        affected them.
         """
         files, stable = {}, {}
         for test_name in retain:
             files.setdefault(home_file(test_name), set()).add(test_name)
-        for test_name in self.stable_test_names or ():
+        named = self.plan is None or self.plan.stable is not None
+        # testmon.net gets what was collected, nothing else: it keeps the list.
+        for test_name in (self.stable_test_names or ()) if named else ():
             stable.setdefault(home_file(test_name), set()).add(test_name)
         for file in files:
             # An xdist worker deselects the stable tests: they are not among the collected.
             files[file].update(stable.get(file, ()))
         collected = {
-            file: (sorted(test_names), complete) for file, test_names in files.items()
+            # From testmon.net the stable tests are not known by name. What an xdist
+            # worker is left with is then not all of a file: report_collected follows.
+            file: (
+                sorted(test_names),
+                complete and (named or not self.partly_collected),
+            )
+            for file, test_names in files.items()
         }
-        for file in self.verdict.files if self.verdict else ():
+        for file in self.plan.files if self.plan and named else ():
             if file in files or file in self.skip_files:
                 continue
             if file not in stable:
@@ -539,13 +556,27 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             elif not os.path.exists(os.path.join(self.rootdir, file)):
                 collected[file] = (sorted(stable[file]), True)
         if collected:
-            self._push({"fact": "collected", "files": collected})
+            self._report({"fact": "collected", "files": collected})
+
+    def report_collected(self, files, complete=True):
+        """All the tests of collected files, as an xdist worker found them: {test file:
+        names}. The controller hears only of the tests a worker is left with: not of
+        those testmon deselected, and not of those pytest was not started for."""
+        if files and self.plan is not None:
+            self._report(
+                {
+                    "fact": "collected",
+                    "files": {
+                        file: (sorted(names), complete) for file, names in files.items()
+                    },
+                }
+            )
 
     def determine_stable(self, explicit_files=()):
         """Ask which tests are affected; with testmon.net, any failure means .testmondata.
 
         explicit_files: the files pytest was started for. It collects them whatever the
-        verdict says, so their tests have to be known by name.
+        plan says, so the plan has to say which of their tests to run.
         """
         self.explicit_files = set(explicit_files)
         if (
@@ -553,61 +584,68 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         ):  # not made by for_local_run: tests that look at a run's data
             self._open_stores()
         if not isinstance(self.db, RemoteDB):
-            verdict = self.store.select(self._question())
+            plan = self.store.plan(self._question())
         else:
             try:
-                verdict = self._select_remote()
+                plan = self._plan_remote()
             except REMOTE_ERRORS as exc:
                 self._fall_back_to_local(exc)
-                verdict = self.store.select(self._question())
-        self._take(verdict)
+                plan = self.store.plan(self._question())
+        self._take(plan)
         # The receivers learn about the run now; a testmon.net of protocol 2 with it.
-        self._push()
+        self._report()
 
-    def _select_remote(self):
+    def _plan_remote(self):
         try:
-            return self.store.select(self._question())
+            return self.store.plan(self._question())
         except NotSupported:
             # The server does not have protocol 2: the calls every release made.
             self.store.abandon()
             self.store = self.receivers[0] = CallsStore(self.db, self.rootdir)
             self._opened_store(self.store)
-            return self.store.select(self._question())
+            return self.store.plan(self._question())
 
-    def _take(self, verdict):
-        """The selection of the run, from the verdict of its store."""
-        self.verdict = verdict
-        self._settings = dict(verdict.settings)
-        self.system_packages_change = verdict.packages_changed
+    def _take(self, plan):
+        """The selection of the run, from the plan of its store."""
+        self.plan = plan
+        self._settings = dict(plan.settings)
+        self.system_packages_change = plan.packages_changed
         self.unstable_test_names = {
-            name
-            for name, (state, _) in verdict.tests.items()
-            if state not in (STABLE, FAILED)
+            name for name, (state, _) in plan.tests.items() if state != FAILED
         }
         self.failed_test_names = {
-            name for name, (state, _) in verdict.tests.items() if state == FAILED
+            name for name, (state, _) in plan.tests.items() if state == FAILED
         }
         self.failing_tests = sorted(self.failed_test_names)
-        self.stable_test_names = set(verdict.tests) - self.unstable_test_names
+        # A test that failed and is not affected counts as stable, and runs again.
+        self.stable_test_names = (
+            set(plan.stable or ()) | set(plan.deselect) | self.failed_test_names
+        )
         self.skip_files = {
-            file for file, status in verdict.files.items() if status == ALL_STABLE
+            file for file, status in plan.files.items() if status == SKIP
         }
-        listed_files = {home_file(name) for name in verdict.tests}
-        self.unlisted_files = self.skip_files - listed_files
+        named_files = {home_file(name) for name in plan.tests}
         self.unstable_files = {home_file(name) for name in self.unstable_test_names} | {
             file
-            for file, status in verdict.files.items()
-            if status == ALL_TO_RUN and file not in listed_files
+            for file, status in plan.files.items()
+            if status == RUN_ALL and file not in named_files
         }
-        if verdict.all_files is None:
-            # testmon.net tells about the test files, and how many files it knows.
-            self.all_files = set(verdict.files)
-            self.stable_files = set(self.skip_files)
-            self.unchanged_files = max(
-                verdict.known_files - len(self.unstable_files), 0
-            )
+        if plan.stable is None:
+            # testmon.net names the tests to run. In a file to collect, the others
+            # are deselected if they are those the plan expects there; where it does
+            # not know the tests of the file, it names the stable ones.
+            self.unlisted_files = set(self.skip_files)
+            self.checked_files = dict(plan.expected)
         else:
-            self.all_files = set(verdict.all_files)
+            self.unlisted_files, self.checked_files = set(), {}
+        self.mismatched_files = set()
+        if plan.all_files is None:
+            # testmon.net tells about the test files, and how many files it knows.
+            self.all_files = set(plan.files)
+            self.stable_files = set(self.skip_files)
+            self.unchanged_files = max(plan.known_files - len(self.unstable_files), 0)
+        else:
+            self.all_files = set(plan.all_files)
             self.stable_files = self.all_files - self.unstable_files
             self.unchanged_files = len(self.stable_files)
 
@@ -615,14 +653,16 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
     def avg_durations(self) -> dict:
         stats = defaultdict(lambda: {"test_execution": 0, "sum_duration": 0})
 
-        if self.verdict is None:  # not asked yet: what the storage has
+        if self.plan is None:  # not asked yet: what the storage has
             durations = {
                 name: outcome.get("duration")
                 for name, outcome in self.all_tests.items()
             }
         else:
             durations = {
-                name: duration for name, (_, duration) in self.verdict.tests.items()
+                **(self.plan.stable or {}),
+                **self.plan.deselect,
+                **{name: duration for name, (_, duration) in self.plan.tests.items()},
             }
         for test_execution_id, duration in durations.items():
             class_name = get_test_execution_class_name(test_execution_id)
@@ -646,7 +686,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
 
         return durations
 
-    def _push(self, *facts):
+    def _report(self, *facts):
         """Hand facts to every receiver; the first time, the `run` fact goes ahead of them."""
         if not self._opened:
             self._opened = True
@@ -659,18 +699,18 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                 *facts,
             )
         for receiver in self.receivers:
-            receiver.push(list(facts))
+            receiver.report(list(facts))
 
     def save_test_execution_file_fps(self, test_executions_fingerprints):
         for outcome in test_executions_fingerprints.values():
             if "duration" in outcome and not outcome.get("forced"):
                 self._executed[0] += 1
                 self._executed[1] += outcome.get("duration") or 0
-        self._push({"fact": "results", "tests": test_executions_fingerprints})
+        self._report({"fact": "results", "tests": test_executions_fingerprints})
 
     def finish_execution(self, duration, select):
         saved_time, all_time, saved_tests, all_tests = self._run_stats()
-        self._push(
+        self._report(
             {
                 "fact": "finish",
                 "duration": duration,
@@ -683,10 +723,10 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         )
 
     def _run_stats(self):
-        """(seconds saved, of all, tests saved, of all) of this run, as far as the verdict
+        """(seconds saved, of all, tests saved, of all) of this run, as far as the plan
         tells: the stable tests are saved, and the others ran."""
-        stable_tests = self.verdict.stable_tests if self.verdict else 0
-        stable_seconds = self.verdict.stable_seconds if self.verdict else 0.0
+        stable_tests = self.plan.stable_tests if self.plan else 0
+        stable_seconds = self.plan.stable_seconds if self.plan else 0.0
         return (
             stable_seconds,
             stable_seconds + self._executed[1],
@@ -711,12 +751,12 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         )
 
     def setting(self, name):
-        """A project-wide value, as the verdict brought it (or as this run set it)."""
+        """A project-wide value, as the plan brought it (or as this run set it)."""
         return self._settings.get(name)
 
     def set_setting(self, name, value):
         self._settings[name] = value
-        self._push({"fact": "set", "name": name, "value": value})
+        self._report({"fact": "set", "name": name, "value": value})
 
 
 def get_test_execution_class_name(node_id):

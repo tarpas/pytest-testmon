@@ -1,7 +1,7 @@
 """Where test results are kept, behind two methods.
 
-    select(question) -> Verdict   which tests to run; the pytest run waits for the answer
-    push(facts)                   what the run found out; nobody waits for an answer
+    plan(question) -> Plan   which tests to run; the pytest run waits for the answer
+    report(facts)            what the run found out; nobody waits for an answer
 
 A question is the environment and the source tree. A fact is a dict with its kind in
 "fact" and plain values:
@@ -17,7 +17,8 @@ The stores:
     CallsStore   the calls of db.DB behind the two methods: the local .testmondata, in
                  process, and a testmon.net that does not have protocol 2
     RemoteStore  protocol 2 of testmon.net (testmon/codec.py has its messages): one
-                 question, and a Sender that hands the facts over beside the tests
+                 question, the evidence the server asks for (`supply`), and a Sender
+                 that hands the facts over beside the tests
 """
 
 import http.client
@@ -34,7 +35,7 @@ from xml.parsers.expat import ExpatError
 
 from testmon import codec
 from testmon import TESTMON_VERSION
-from testmon.codec import AFFECTED, ALL_STABLE, ALL_TO_RUN, FAILED, SOME_TO_RUN, STABLE
+from testmon.codec import AFFECTED, COLLECT, FAILED, RUN_ALL, SKIP, STABLE
 from testmon.common import get_logger
 from testmon.process_code import Module, get_files_shas, methods_to_checksums
 
@@ -53,9 +54,9 @@ REMOTE_ERRORS = (
     EOFError,
 )
 
-SELECT_BUDGET = 15  # seconds a run waits for its verdict before it uses .testmondata
+PLAN_BUDGET = 15  # seconds a run waits for its plan before it uses .testmondata
 EXIT_BUDGET = 10  # seconds a run waits at its end for the facts to be handed over
-NO_VERDICT_EXIT_BUDGET = 1  # the same, when the server gave no verdict and took no fact
+NO_PLAN_EXIT_BUDGET = 1  # the same, when the server gave no plan and took no fact
 BATCH_BYTES = 128 * 1024  # a batch of facts is sent when its columns have this much
 BATCH_SECONDS = 1  # or when its first fact is this old
 # Seconds before a batch without an answer is repeated: at first, and at most.
@@ -65,7 +66,7 @@ REFUSALS = 3  # faults of the server after which a batch is given up
 # With at most this many changed files, their blocks go with the question.
 BLOCKS_UP_FRONT = 100
 BLOCKS_PER_RUN = 300  # files whose blocks a run sends because the server wants them
-NO_PROTOCOL_2_FOR = 24 * 3600  # seconds until a server without select is asked again
+NO_PROTOCOL_2_FOR = 24 * 3600  # seconds until a server without plan is asked again
 RACY_NS = 2_000_000_000  # a file this close to the state's save may have changed unseen
 
 # Beside .testmondata: what the next run on this machine starts from, and the batches
@@ -114,14 +115,14 @@ def collect_mhashes(source_tree, new_changed_file_data):
 
 
 class Question:  # pylint: disable=too-few-public-methods
-    """What `select` is asked: which tests to run in this environment, on this source tree."""
+    """What `plan` is asked: which tests to run in this environment, on this source tree."""
 
     def __init__(self, environment, source_tree, metadata=None, explicit_files=()):
         self.environment = environment  # (name, python version, packages)
         self.source_tree = source_tree
         self.metadata = metadata or {}  # client version, git heads, CI
-        # The files pytest was started for. It collects them whatever the verdict
-        # says, so their tests have to be listed.
+        # The files pytest was started for. It collects them whatever the plan says,
+        # so the plan has to say which of their tests to run.
         self.explicit_files = set(explicit_files)
 
 
@@ -131,14 +132,14 @@ def file_statuses(tests):
     for name, (state, _) in tests.items():
         (stable if state == STABLE else to_run).add(home_file(name))
     return {
-        **dict.fromkeys(stable - to_run, ALL_STABLE),
-        **dict.fromkeys(stable & to_run, SOME_TO_RUN),
-        **dict.fromkeys(to_run - stable, ALL_TO_RUN),
+        **dict.fromkeys(stable - to_run, SKIP),
+        **dict.fromkeys(stable & to_run, COLLECT),
+        **dict.fromkeys(to_run - stable, RUN_ALL),
     }
 
 
 class CallsStore:  # pylint: disable=too-many-instance-attributes
-    """The calls of db.DB behind select and push.
+    """The calls of db.DB behind plan and report.
 
     `database` is the local db.DB, or testmon_core.RemoteDB for a testmon.net without
     protocol 2. The calls and their order are those the plugin made before the two
@@ -166,7 +167,7 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
                 self.database.use(result)
         return self.exec_id
 
-    def select(self, question):
+    def plan(self, question):
         database, tree = self.database, question.source_tree
         self.open(question.environment, question.metadata)
         files_fshas = {}
@@ -197,8 +198,11 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
                 {filename: files_mhashes[filename] for filename in unknown},
             )["affected"]
         )
-        verdict = codec.Verdict()
-        verdict.all_files = set(database.filenames(self.exec_id))
+        plan = codec.Plan()
+        plan.all_files = set(database.filenames(self.exec_id))
+        # This store knows every test by name: the stable ones are deselected by name.
+        plan.stable = {}
+        states = {}
         # Everything the selection needs is read here, while a failure of testmon.net still
         # means falling back; a later, lenient read would return "no tests failed".
         for name, outcome in database.all_test_executions(self.exec_id).items():
@@ -207,22 +211,26 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
                 state = AFFECTED
             else:
                 state = FAILED if outcome["failed"] else STABLE
-                verdict.stable_tests += state == STABLE
-                verdict.stable_seconds += duration if state == STABLE else 0
-            verdict.tests[name] = (state, duration)
-            verdict.known_tests += 1
-            verdict.known_seconds += duration
-        verdict.files = file_statuses(verdict.tests)
-        verdict.packages_changed = self.packages_changed
-        verdict.new_store = bool(getattr(database, "file_created", False))
+            states[name] = (state, duration)
+            plan.known_tests += 1
+            plan.known_seconds += duration
+            if state == STABLE:
+                plan.stable[name] = duration
+                plan.stable_tests += 1
+                plan.stable_seconds += duration
+            else:
+                plan.tests[name] = (state, duration)
+        plan.files = file_statuses(states)
+        plan.packages_changed = self.packages_changed
+        plan.new_store = bool(getattr(database, "file_created", False))
         last_notice = database.fetch_attribute("last_survey_notification_date")
         if last_notice:
-            verdict.settings["last_survey_notification_date"] = last_notice
+            plan.settings["last_survey_notification_date"] = last_notice
         if hasattr(database, "lenient"):
             database.lenient = True  # from here on the pytest run must go on
-        return verdict
+        return plan
 
-    def push(self, facts):
+    def report(self, facts):
         for fact in facts:
             kind = fact["fact"]
             if kind == "run":
@@ -319,15 +327,15 @@ class State:
             logger.debug("%r: the state of this run is not kept", exc)
 
 
-def read_checkout(tree, state):
+def read_checkout(tree, state, more=()):
     """({path: fsha}, {path: (size, mtime in ns)}) of the files a test may depend on: the
-    Python files git tracks, and those the state names. Only a file that neither git nor
-    the state vouches for is read; the second dict has what such a file looked like
-    before it was read."""
+    Python files git tracks, those the state names, and `more`. Only a file that neither
+    git nor the state vouches for is read; the second dict has what such a file looked
+    like before it was read."""
     index = get_files_shas(tree.rootdir)
     seen = state.get("files", {})
     paths = {path for path in (*index, *index.modified) if is_python_file(path)}
-    paths.update(state.get("checkout", {}), state.get("more", []), seen)
+    paths.update(state.get("checkout", {}), state.get("more", []), seen, more)
     checkout, stats = {}, {}
     for path in paths:
         if not codec.sendable(path):
@@ -389,7 +397,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
         self.run = os.urandom(8).hex()  # the id of the run; the client makes it
         self.state = State(datafile + STATE_SUFFIX)
         self._proxy = proxy
-        self._asker = connect("q", SELECT_BUDGET) if connect else proxy
+        self._asker = connect("q", PLAN_BUDGET) if connect else proxy
         self.sender = Sender(
             self.run,
             (lambda: connect("w", None)) if connect else (lambda: proxy),
@@ -403,26 +411,27 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
         self._stats = {}
         self.checkout = {}  # the same as {path: key}, as it was sent
         self.base = None  # the checkout of the state, if the question was a difference
-        self.verdict = None
+        self.answer = None  # the plan that was taken
         self.sent_blocks = set()
         self.result_files = set()
-        self.select_seconds = None
+        self.plan_seconds = None
         self._unreached = False
-        self._listed = set()
+        self._collect = set()
 
-    def select(self, question):
-        """One question, and one more if the server needs blocks or files it did not get.
+    def plan(self, question):
+        """One question; and, if the server needs blocks or misses files, the evidence
+        for a better plan.
 
         Raises NotSupported for a server without protocol 2, and what the connection
-        raises if no verdict comes within SELECT_BUDGET.
+        raises if no plan comes within PLAN_BUDGET.
         """
         started = time.monotonic()
         self.environment, self.metadata = question.environment, question.metadata
         self.tree = question.source_tree
-        self._listed = question.explicit_files
+        self._collect = question.explicit_files
         if self.state.get("legacy", {}).get(self.url or "", 0) > time.time():
             raise NotSupported()
-        self.fshas, self._stats = read_checkout(self.tree, self.state)
+        self.fshas, self._stats = read_checkout(self.tree, self.state, self._collect)
         if self.state.get("base", False):
             self.base = {
                 path: codec.version_key(fsha)
@@ -434,50 +443,45 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             if self.base is not None and self.base.get(path) != codec.version_key(fsha)
         ]
         blocks_of = set(changed if len(changed) <= BLOCKS_UP_FRONT else ())
-        verdict = self._ask(blocks_of, started)
-        if verdict.unknown_base:
+        plan = self._ask(blocks_of, started)
+        if plan.unknown_base:
             self.base = None
-            verdict = self._ask(blocks_of, started)
-        if not verdict.complete:
-            # Safe as it is: what the server could not judge is marked to run. With the
-            # blocks it asks for, and the files it misses, the list gets shorter.
-            more = set(verdict.needed)
-            for path in verdict.missing:
+            plan = self._ask(blocks_of, started)
+        if not plan.complete:
+            # Safe as it is: what the server could not judge is to run. With the blocks
+            # it asks for, and the files it misses, less is.
+            more = set(plan.needed)
+            for path in plan.missing:
                 module = self.tree.get_file(path) if codec.sendable(path) else None
                 if module and module.fs_fsha:
                     self.fshas[path] = module.fs_fsha
                     more.add(path)
             if more:
                 try:
-                    verdict = self._ask(blocks_of | more, started)
+                    plan = self._supply(plan.challenge, more, blocks_of, started)
                 except REMOTE_ERRORS as exc:
-                    logger.debug("%r: the first verdict of testmon.net is used", exc)
-        self.verdict = verdict
-        self.select_seconds = time.monotonic() - started
-        return verdict
+                    logger.debug("%r: the first plan of testmon.net is used", exc)
+        self.answer = plan
+        self.plan_seconds = time.monotonic() - started
+        return plan
 
-    def _ask(self, blocks_of, started):
-        blocks = collect_mhashes(self.tree, sorted(blocks_of & set(self.fshas)))
-        # Reading a file for its blocks shows if it changed since git was asked for its
-        # fsha: the question names the content the blocks are of.
+    def _blocks(self, paths):
+        """{path: block checksums} of the files, and the checkout as it is once they
+        are read: reading a file for its blocks shows if it changed since git was asked
+        for its fsha, and a message names the content the blocks are of."""
+        blocks = collect_mhashes(self.tree, sorted(set(paths) & set(self.fshas)))
         take_fshas_of_what_was_read(self.tree, self.fshas, list(blocks))
         blocks = {path: blocks[path] for path in blocks if path in self.fshas}
-        checkout = {path: codec.version_key(fsha) for path, fsha in self.fshas.items()}
-        self.checkout = checkout
-        remaining = max(1.0, SELECT_BUDGET - (time.monotonic() - started))
+        return blocks, {
+            path: codec.version_key(fsha) for path, fsha in self.fshas.items()
+        }
+
+    def _call(self, method, *arguments, started):
+        remaining = max(1.0, PLAN_BUDGET - (time.monotonic() - started))
         if isinstance(self._asker, xmlrpc.client.ServerProxy):
             self._asker("transport").timeout = remaining
-        question = codec.question_columns(
-            self.environment,
-            checkout,
-            base=self.base,
-            blocks=blocks,
-            budget=remaining,
-            client=TESTMON_VERSION,
-            listed=self._listed & set(checkout),
-        )
         try:
-            answer = self._asker.select(question)
+            return getattr(self._asker, method)(*arguments)
         except xmlrpc.client.Fault as fault:
             if "is not supported" not in fault.faultString:
                 raise
@@ -488,14 +492,59 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             raise NotSupported() from fault
         except AttributeError as exc:  # not an xmlrpc proxy: a store without the method
             raise NotSupported() from exc
-        self.sent_blocks = set(blocks)
+
+    def _taken(self, answer, checkout, blocks):
+        self.checkout = checkout
+        self.sent_blocks.update(blocks)
         try:
-            return codec.verdict_from(answer, checkout)
+            return codec.plan_from(answer, checkout)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
-            # Not what a verdict looks like: as good as no answer.
+            # Not what a plan looks like: as good as no answer.
             raise xmlrpc.client.ResponseError(repr(exc)) from exc
 
-    def push(self, facts):
+    def _ask(self, blocks_of, started):
+        blocks, checkout = self._blocks(blocks_of)
+        self.checkout = checkout
+        question = codec.question_columns(
+            self.environment,
+            checkout,
+            base=self.base,
+            blocks=blocks,
+            budget=max(1.0, PLAN_BUDGET - (time.monotonic() - started)),
+            client=TESTMON_VERSION,
+            collect=self._collect,
+            run=self.run,
+        )
+        return self._taken(
+            self._call("plan", question, started=started), checkout, blocks
+        )
+
+    def _supply(self, challenge, more, blocks_of, started):
+        """The plan again, with the blocks of the files in `more`. The server kept the
+        question under `challenge`, so only the evidence goes: the blocks, and the
+        files that the question did not name or named with another content."""
+        before = self.checkout
+        blocks, checkout = self._blocks(more)
+        if challenge is not None:
+            evidence = codec.evidence_columns(
+                files={
+                    path: key
+                    for path, key in checkout.items()
+                    if before.get(path) != key
+                },
+                blocks=blocks,
+            )
+            plan = self._taken(
+                self._call("supply", challenge, evidence, started=started),
+                checkout,
+                blocks,
+            )
+            if not plan.unknown_challenge:
+                return plan
+        # The server does not have the question any more: all of it again.
+        return self._ask(blocks_of | more, started)
+
+    def report(self, facts):
         for fact in facts:
             try:
                 self._put(fact)
@@ -515,7 +564,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
                     self.environment,
                     self.checkout,
                     # A difference only from a checkout the server just had.
-                    base=None if self.verdict is None else self.base,
+                    base=None if self.answer is None else self.base,
                     client=TESTMON_VERSION,
                     git_heads="\n".join(self.metadata.get("git_heads") or ()),
                     ci=self.metadata.get("ci"),
@@ -523,15 +572,12 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             )
             self._put_blocks(self.sent_blocks)
         elif kind == "collected":
-            self.sender.put(
-                codec.collected_fact(
-                    {
-                        path: (list(filter(codec.sendable, names)), complete)
-                        for path, (names, complete) in fact["files"].items()
-                        if codec.sendable(path)
-                    }
-                )
-            )
+            files = {
+                path: (list(filter(codec.sendable, names)), complete)
+                for path, (names, complete) in fact["files"].items()
+                if codec.sendable(path)
+            }
+            self.sender.put(codec.collected_fact(files, self._versions(files)))
         elif kind == "results":
             tests = {
                 name: outcome
@@ -553,26 +599,36 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
                         for key in fact
                         if key not in ("fact", "duration")
                     },
-                    select_ms=None
-                    if self.select_seconds is None
-                    else int(self.select_seconds * 1000),
+                    plan_ms=None
+                    if self.plan_seconds is None
+                    else int(self.plan_seconds * 1000),
                 )
             )
         elif kind == "set":
             self.sender.put(codec.set_fact(fact["name"], fact["value"]))
 
+    def _versions(self, paths):
+        """{path: key} of the content the files were collected from, as far as known:
+        the server keeps the list of a file's tests for that version."""
+        versions = {}
+        for path in paths:
+            module = self.tree.get_file(path) if self.tree is not None else None
+            if module is not None and module.fs_fsha:
+                versions[path] = codec.version_key(module.fs_fsha)
+        return versions
+
     def _wanted(self):
-        if self.verdict is None:
+        if self.answer is None:
             return []
-        return sorted(self.verdict.wanted - self.sent_blocks)
+        return sorted(self.answer.wanted - self.sent_blocks)
 
     def _put_blocks(self, paths):
         """The blocks of file versions the server has not seen, of the content the
         checkout names."""
-        if self.tree is None or self.verdict is None:
+        if self.tree is None or self.answer is None:
             return
         files_checksums = {}
-        for path in set(paths) & self.verdict.wanted:
+        for path in set(paths) & self.answer.wanted:
             module = self.tree.get_file(path)
             if module is None:
                 continue
@@ -585,8 +641,8 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
         if files_checksums:
             self.sender.put(codec.blocks_fact(files_checksums, self.checkout))
 
-    def no_verdict(self):
-        """The server gave no verdict: at the end of the run it is not waited for long."""
+    def no_plan(self):
+        """The server gave no plan: at the end of the run it is not waited for long."""
         self._unreached = True
 
     def abandon(self):
@@ -600,8 +656,8 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
     def close(self):
         """Wait, within a budget, until the facts are handed over; then let go."""
         unreached = self._unreached and not self.sender.sent
-        self.sender.flush(NO_VERDICT_EXIT_BUDGET if unreached else EXIT_BUDGET)
-        if self.tree is not None and self.checkout:
+        self.sender.flush(NO_PLAN_EXIT_BUDGET if unreached else EXIT_BUDGET)
+        if self.tree is not None and (self.checkout or self.result_files):
             # What the next run on this machine starts from. It sends only what differs
             # from this checkout, if the server got it: with the first batch of the run.
             index = get_files_shas(self.rootdir)
@@ -635,7 +691,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
 
 
 class Sender:  # pylint: disable=too-many-instance-attributes
-    """Hands the facts of a run over to testmon.net: push(run, seq, facts).
+    """Hands the facts of a run over to testmon.net: report(run, seq, facts).
 
     The facts are sent in batches, by size or after a second, in the order they came. A
     batch is repeated with its seq until the server answers: "ok" (it has the batch,
@@ -713,12 +769,12 @@ class Sender:  # pylint: disable=too-many-instance-attributes
         with self._lock:
             self._batches.extendleft(reversed(spooled))
 
-    def _push(self, batch):
+    def _send(self, batch):
         """Hand one batch over; True if the server has it."""
         try:
             if self._proxy is None:
                 self._proxy = self._connect()
-            answer = self._proxy.push(*batch)
+            answer = self._proxy.report(*batch)
         except xmlrpc.client.Fault as exc:
             # The server got the batch and could not take it.
             self._refused += 1
@@ -767,7 +823,7 @@ class Sender:  # pylint: disable=too-many-instance-attributes
             if batch is None:
                 self._wake.wait(None if age is None else max(0.0, BATCH_SECONDS - age))
                 self._wake.clear()
-            elif self._push(batch):
+            elif self._send(batch):
                 pause = FIRST_PAUSE
             elif self._ending.is_set():
                 time.sleep(min(pause, ENDING_PAUSE))
@@ -783,7 +839,7 @@ class Sender:  # pylint: disable=too-many-instance-attributes
         with self._lock:
             self._form()
         while self._batches and not self.stopped:
-            if not self._push(self._batches[0]):
+            if not self._send(self._batches[0]):
                 break
 
     def flush(self, budget):
@@ -829,7 +885,7 @@ def write_spool(path, batches):
         with open(path, "ab") as spool:
             for batch in batches:
                 body = zlib.compress(
-                    xmlrpc.client.dumps(batch, "push", allow_none=True).encode(), 6
+                    xmlrpc.client.dumps(batch, "report", allow_none=True).encode(), 6
                 )
                 if spool.tell() + len(body) > SPOOL_BYTES:
                     break

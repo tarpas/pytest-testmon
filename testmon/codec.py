@@ -1,7 +1,8 @@
 """The messages of protocol 2, as testmon.net and this client exchange them.
 
-Two calls: `select` asks which tests to run, `push` hands over facts. A message is an
-XML-RPC struct; whatever repeats per file or per test travels as one packed column:
+Three calls. `plan` asks which tests to run; `supply` hands over what the plan asked for
+and gets a better one; `report` hands over the facts of the run. A message is an XML-RPC
+struct; whatever repeats per file or per test travels as one packed column:
 
     a list of numbers   a little-endian array
     a list of strings   joined by newlines
@@ -28,16 +29,20 @@ HASH_BYTES = 8  # of a file's content hash: the start of its git blob hash
 ZLIB_LEVEL = 6
 MAX_COLUMN_BYTES = 256 * 1024**2  # what a column may decompress to
 
-# The low bits of a file's status byte in a verdict, and the two flags above them.
-NOT_A_TEST_FILE = 0  # no test of the file is known
-ALL_STABLE = 1  # every known test is stable: the file need not be collected
-SOME_TO_RUN = 2  # its known tests are listed, with their states
-ALL_TO_RUN = 3  # every known test has to run; they are not listed
+# What to do with a test file: the low bits of its status byte in a plan. Two flags
+# above them.
+NO_KNOWN_TEST = 0  # no test of the file is known: pytest collects it as it would
+SKIP = 1  # every test of the file is stable: it need not be collected
+COLLECT = (
+    2  # run the tests the plan names; deselect the rest if they are those expected
+)
+RUN_ALL = 3  # every test of the file has to run; none is named
 STATUS_MASK = 0x03
 BLOCKS_WANTED = 0x04  # the server lacks the blocks of this version: send them as a fact
-BLOCKS_NEEDED = 0x08  # ... and with them this verdict would be shorter
+BLOCKS_NEEDED = 0x08  # ... and with them this plan would be shorter
 
-# The state of a listed test: stable, or the reason to run it.
+# Why a test runs. A plan of testmon.net names no stable test; a store that knows every
+# test by name (the calls of db.DB) has that state too.
 STABLE = 0
 AFFECTED = 1  # a block it depends on changed, or it has no result yet
 FAILED = 2  # its dependencies did not change, but it failed last time
@@ -48,7 +53,7 @@ FLAG_FAILED = 0x01
 FLAG_NOT_FORCED = 0x02  # the test had to run
 FLAG_FORCED = 0x04  # it ran although it was stable
 
-# The answers to `push`.
+# The answers to `report`.
 OK, LATER, STOP = "ok", "later", "stop"
 
 
@@ -224,7 +229,7 @@ def blocks_from(columns, prefix="") -> dict:
 
 
 #
-# select: the question and the verdict
+# plan and supply: the question, the plan, the evidence
 #
 def question_columns(  # pylint: disable=too-many-arguments
     environment,
@@ -234,11 +239,13 @@ def question_columns(  # pylint: disable=too-many-arguments
     blocks=None,
     budget=None,
     client=None,
-    listed=(),
+    collect=(),
+    run=None,
 ) -> dict:
     """environment: (name, python version, packages as text).
-    listed: files whose tests the verdict has to list whatever their state: pytest was
-    started for them, so it collects them."""
+    collect: files pytest collects whatever the plan says, because it was started for
+    them; the plan then says which of their tests to run.
+    run: the id of the run that asks."""
     name, python_version, packages = environment
     columns = {
         "environment": name,
@@ -248,12 +255,14 @@ def question_columns(  # pylint: disable=too-many-arguments
     }
     if blocks:
         columns.update(blocks_columns(blocks, prefix="block_"))
-    if listed:
-        columns["list"] = pack_strings(sorted(listed))
+    if collect:
+        columns["collect"] = pack_strings(sorted(collect))
     if budget is not None:
         columns["budget_ms"] = int(budget * 1000)
     if client:
         columns["client"] = client
+    if run:
+        columns["run"] = run
     return columns
 
 
@@ -263,20 +272,63 @@ def packages_digest(packages) -> bytes:
     ).digest()
 
 
-def verdict_columns(statuses, listed, **scalars) -> dict:
+def names_digest(path, names) -> bytes:
+    """Names one set of tests of the file `path`, by their names without the path."""
+    relative = sorted(name[len(path) :] for name in names if sendable(name))
+    return hashlib.blake2b(
+        "\n".join(relative).encode("utf-8", "surrogateescape"), digest_size=HASH_BYTES
+    ).digest()
+
+
+def asks_for_evidence(answer) -> bool:
+    """Whether the plan (as columns) would be better with blocks or files it names."""
+    return bool(unpack(answer.get("missing", b""))) or any(
+        status & BLOCKS_NEEDED for status in unpack(answer.get("file_status", b""))
+    )
+
+
+def evidence_columns(files=None, blocks=None) -> dict:
+    """What `supply` hands over: files the plan missed, as {path: key}, and all block
+    checksums of files, as {path: checksums}."""
+    columns = checkout_columns(files) if files else {}
+    if blocks:
+        columns.update(blocks_columns(blocks, prefix="block_"))
+    return columns
+
+
+def supplied(question, evidence) -> dict:
+    """The question that was asked, with the evidence that came after it."""
+    hashes = split_hashes(question.get("hashes", b""))
+    files = dict(zip(unpack_strings(question.get("paths", b""), len(hashes)), hashes))
+    files.update(checkout_from(evidence))
+    blocks = {
+        **blocks_from(question, prefix="block_"),
+        **blocks_from(evidence, prefix="block_"),
+    }
+    # With a `base`, paths and hashes are the changed and the new files: more of them.
+    merged = {**question, **checkout_columns(files)}
+    if blocks:
+        merged.update(blocks_columns(blocks, prefix="block_"))
+    return merged
+
+
+def plan_columns(statuses, named, expected, **scalars) -> dict:
     """statuses: one byte per file of the checkout, in the order of its sorted paths.
-    listed: {index of a file in that order: [(test name, state, duration), ...]}."""
-    files = sorted(listed)
-    tests = [test for index in files for test in listed[index]]
+    named: {index of a file in that order: [(test name, state, duration), ...]}: the
+    tests to run and, for a file without `expected`, the stable ones.
+    expected: {index: names_digest of the tests of the file to deselect}."""
+    files = sorted(set(named) | set(expected))
+    tests = [test for index in files for test in named.get(index, ())]
     paths_of = scalars.pop("paths")
     return {
         "file_status": pack(statuses),
         "files": pack_ints("I", files),
-        "counts": pack_ints("I", [len(listed[index]) for index in files]),
+        "digests": b"".join(expected.get(index, bytes(HASH_BYTES)) for index in files),
+        "counts": pack_ints("I", [len(named.get(index, ())) for index in files]),
         "names": pack_strings(
             name[len(paths_of[index]) :]
             for index in files
-            for name, _, _ in listed[index]
+            for name, _, _ in named.get(index, ())
         ),
         "states": pack(bytes(state for _, state, _ in tests)),
         "durations": pack_ints("f", [duration or 0.0 for _, _, duration in tests]),
@@ -284,16 +336,23 @@ def verdict_columns(statuses, listed, **scalars) -> dict:
     }
 
 
-class Verdict:  # pylint: disable=too-many-instance-attributes
-    """What `select` answers, for the checkout of the question.
+class Plan:  # pylint: disable=too-many-instance-attributes
+    """What `plan` answers, for the checkout of the question.
 
-    files       {path: status} of the test files: ALL_STABLE, SOME_TO_RUN or ALL_TO_RUN
-    tests       {test name: (state, duration)} of the files with SOME_TO_RUN, and of those
-                the question asked to list. A collected test of such a file that is not
-                listed is new.
+    files       {path: status} of the test files: SKIP, COLLECT or RUN_ALL
+    tests       {test name: (state, duration)}: the tests to run that the plan names, in
+                the files to COLLECT
+    expected    {path: names_digest} of the files to COLLECT whose tests the store
+                knows: of the tests that are deselected there. If the client collects
+                other tests than those and the named ones, all of the file runs.
+    deselect    {test name: duration}: the stable tests of the other files to COLLECT.
+                What the client collects there beside them and `tests` is new, and runs.
+    stable      {test name: duration} from a store that knows every test by name; None
+                from testmon.net. With it the stable tests are deselected by name.
     wanted      the files whose blocks the store wants as a fact
-    needed      those of them that would shorten this verdict
+    needed      those of them that would shorten this plan
     missing     files a result depends on that the checkout did not name
+    challenge   names the question for `supply`, if evidence can improve the plan
     known_tests, known_seconds, stable_tests, stable_seconds: the totals
     settings    the project's values
     """
@@ -301,9 +360,13 @@ class Verdict:  # pylint: disable=too-many-instance-attributes
     def __init__(self):
         self.files = {}
         self.tests = {}
+        self.expected = {}
+        self.deselect = {}
+        self.stable = None
         self.wanted = set()
         self.needed = set()
         self.missing = set()
+        self.challenge = None
         self.known_tests = self.stable_tests = 0
         self.known_seconds = self.stable_seconds = 0.0
         self.settings = {}
@@ -311,6 +374,7 @@ class Verdict:  # pylint: disable=too-many-instance-attributes
         self.packages_changed = False
         self.new_store = False
         self.unknown_base = False
+        self.unknown_challenge = False
         self.all_files = None  # the files results depend on, where the store tells
         self.known_files = 0  # how many they are
 
@@ -319,50 +383,58 @@ class Verdict:  # pylint: disable=too-many-instance-attributes
         return not self.needed and not self.missing
 
 
-def verdict_from(columns, checkout) -> Verdict:
-    verdict = Verdict()
-    if columns.get("unknown_base"):
-        verdict.unknown_base = True
-        return verdict
+def plan_from(columns, checkout) -> Plan:
+    plan = Plan()
+    plan.unknown_base = bool(columns.get("unknown_base"))
+    plan.unknown_challenge = bool(columns.get("unknown_challenge"))
+    if plan.unknown_base or plan.unknown_challenge:
+        return plan
     paths = sorted(checkout)
     statuses = unpack(columns.get("file_status", b""))
     if len(statuses) != len(paths):
         raise ValueError(
-            f"a verdict about {len(statuses)} files for a checkout of {len(paths)}"
+            f"a plan about {len(statuses)} files for a checkout of {len(paths)}"
         )
     for path, status in zip(paths, statuses):
         if status & STATUS_MASK:
-            verdict.files[path] = status & STATUS_MASK
+            plan.files[path] = status & STATUS_MASK
         if status & BLOCKS_WANTED:
-            verdict.wanted.add(path)
+            plan.wanted.add(path)
         if status & BLOCKS_NEEDED:
-            verdict.needed.add(path)
+            plan.needed.add(path)
+    files = unpack_ints("I", columns.get("files", b""))
     counts = unpack_ints("I", columns.get("counts", b""))
+    digests = split_hashes(columns.get("digests", b""))
     states = unpack(columns.get("states", b""))
     names = iter(unpack_strings(columns.get("names", b""), len(states)))
     durations = unpack_ints("f", columns.get("durations", b""))
     position = 0
-    for index, count in zip(unpack_ints("I", columns.get("files", b"")), counts):
+    for index, count, digest in zip(files, counts, digests):
+        if any(digest):
+            plan.expected[paths[index]] = digest
         for _ in range(count):
-            verdict.tests[paths[index] + next(names)] = (
-                states[position],
-                durations[position],
-            )
+            name = paths[index] + next(names)
+            if states[position] == STABLE:
+                plan.deselect[name] = durations[position]
+            else:
+                plan.tests[name] = (states[position], durations[position])
             position += 1
-    verdict.missing = set(unpack_strings(columns.get("missing", b"")))
+    plan.missing = set(unpack_strings(columns.get("missing", b"")))
+    if columns.get("challenge"):
+        plan.challenge = raw(columns["challenge"])
     for total in ("known_tests", "stable_tests"):
-        setattr(verdict, total, int(columns.get(total) or 0))
+        setattr(plan, total, int(columns.get(total) or 0))
     for total in ("known_seconds", "stable_seconds"):
-        setattr(verdict, total, float(columns.get(total) or 0))
-    verdict.known_files = int(columns.get("known_files") or 0)
-    verdict.settings = dict(columns.get("settings") or {})
-    verdict.as_of = columns.get("as_of")
-    verdict.packages_changed = bool(columns.get("packages_changed"))
-    return verdict
+        setattr(plan, total, float(columns.get(total) or 0))
+    plan.known_files = int(columns.get("known_files") or 0)
+    plan.settings = dict(columns.get("settings") or {})
+    plan.as_of = columns.get("as_of")
+    plan.packages_changed = bool(columns.get("packages_changed"))
+    return plan
 
 
 #
-# push: the facts
+# report: the facts
 #
 def run_fact(environment, checkout, base=None, **metadata) -> dict:
     """Opens a run: the environment with its packages, the checkout, and what the client
@@ -394,16 +466,19 @@ def blocks_of_fact(fact) -> dict:
     }
 
 
-def collected_fact(files) -> dict:
+def collected_fact(files, versions=None) -> dict:
     """files: {test file: (names of the tests found in it, whether that is all of them)}.
+    versions: {test file: key of the content it was collected from}.
 
-    The receiver remembers a test it has no result of. With the whole list of a file it
-    also forgets the file's other tests.
+    The receiver remembers a test it has no result of. The whole list of a file it keeps
+    for that version of the file, and forgets the file's other tests for this run.
     """
     paths = sorted(files)
+    versions = versions or {}
     return {
         "fact": "collected",
         "files": pack_strings(paths),
+        "hashes": b"".join(versions.get(path) or bytes(HASH_BYTES) for path in paths),
         "counts": pack_ints("I", [len(files[path][0]) for path in paths]),
         "complete": pack(bytes(1 if files[path][1] else 0 for path in paths)),
         "names": pack_strings(
@@ -413,13 +488,19 @@ def collected_fact(files) -> dict:
 
 
 def collected_from(fact) -> dict:
+    """{test file: (names, whether they are all, the key of the file's version or None)}"""
     counts = unpack_ints("I", fact.get("counts", b""))
     paths = unpack_strings(fact.get("files", b""), len(counts))
     names = iter(unpack_strings(fact.get("names", b""), sum(counts)))
     complete = unpack(fact.get("complete", b"")).ljust(len(paths), b"\0")
+    hashes = split_hashes(fact.get("hashes", b"")) + [b""] * len(paths)
     return {
-        path: ([path + next(names) for _ in range(count)], bool(whole))
-        for path, count, whole in zip(paths, counts, complete)
+        path: (
+            [path + next(names) for _ in range(count)],
+            bool(whole),
+            key if any(key) else None,
+        )
+        for path, count, whole, key in zip(paths, counts, complete, hashes)
     }
 
 

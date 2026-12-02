@@ -101,11 +101,11 @@ class Protocol2Server:
     def __init__(self):
         self.pushed = []
 
-    def select(self, question):
+    def plan(self, question):
         paths = sorted(codec.checkout_from(question))
-        return codec.verdict_columns(bytes(len(paths)), {}, paths=paths)
+        return codec.plan_columns(bytes(len(paths)), {}, {}, paths=paths)
 
-    def push(self, run, seq, facts):
+    def report(self, run, seq, facts):
         self.pushed.extend(facts)
         return codec.OK
 

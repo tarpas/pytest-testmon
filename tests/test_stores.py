@@ -14,10 +14,11 @@ import pytest
 from testmon import codec, process_code, stores, testmon_core
 from testmon.codec import (
     AFFECTED,
-    ALL_STABLE,
-    ALL_TO_RUN,
+    COLLECT,
+    FAILED,
     NOT_JUDGED,
-    SOME_TO_RUN,
+    RUN_ALL,
+    SKIP,
     STABLE,
 )
 from testmon.stores import NotSupported, Question, RemoteStore, Sender, State
@@ -32,45 +33,66 @@ if __import__("importlib.util").util.find_spec("xdist"):
 
 
 class MiniServer:  # pylint: disable=too-many-instance-attributes
-    """A store that speaks protocol 2: one result per test, judged by the versions of the
-    files it depends on, or by their blocks where it has them."""
+    """A store that speaks protocol 2. It keeps one result per test, judged by the
+    versions of the files it depends on (or by their blocks, where it has them), and
+    the tests of each version of a test file, as clients listed them."""
 
     def __init__(self):
         self.results = {}  # test name: (deps as [(path, key, checksums)], failed, duration)
         self.blocks = {}  # (path, key): the block checksums of that version
+        self.lists = {}  # (path, key): the tests of that version of the file
         self.checkouts = {}  # digest: checkout
         self.settings = {}
-        self.questions = []
+        self.questions = []  # as `plan` got them
+        self.supplied = []  # (challenge, evidence) as `supply` got them
+        self.kept = {}  # challenge: the question that waits for evidence
         self.batches = []  # (run, seq, [the facts' kinds])
         self.facts = []
-        self.answers = []  # what the next calls of push answer, or raise
-        self.select_error = None
+        self.answers = []  # what the next calls of report answer, or raise
+        self.plan_error = None
 
-    def select(self, question):
+    def plan(self, question):
         self.questions.append(question)
-        if self.select_error:
-            raise self.select_error
+        if self.plan_error:
+            raise self.plan_error
+        answer = self._plan(question)
+        if codec.asks_for_evidence(answer):
+            answer["challenge"] = bytes([len(self.kept) + 1]) * codec.HASH_BYTES
+            self.kept[answer["challenge"]] = question
+        return answer
+
+    def supply(self, challenge, evidence):
+        self.supplied.append((challenge, evidence))
+        if challenge not in self.kept:
+            return {"unknown_challenge": True}
+        return self._plan(codec.supplied(self.kept[challenge], evidence))
+
+    def _plan(self, question):  # pylint: disable=too-many-locals
         checkout = codec.checkout_from(question, self.checkouts.get)
         if checkout is None:
             return {"unknown_base": True}
         paths = sorted(checkout)
         blocks = {
-            (path, checkout[path]): set(checksums)
-            for path, checksums in codec.blocks_from(question, "block_").items()
+            **self.blocks,
+            **{
+                (path, checkout[path]): set(checksums)
+                for path, checksums in codec.blocks_from(question, "block_").items()
+            },
         }
         statuses = bytearray(len(paths))
-        for path in blocks:
-            statuses[paths.index(path[0])] |= codec.BLOCKS_WANTED
+        for path, key in blocks:
+            if (path, key) not in self.blocks and checkout.get(path) == key:
+                statuses[paths.index(path)] |= codec.BLOCKS_WANTED
         missing, by_file = set(), {}
         for name, (deps, failed, duration) in self.results.items():
-            state = codec.FAILED if failed else STABLE
+            state = FAILED if failed else STABLE
             for path, key, checksums in deps:
                 version = (path, checkout.get(path))
                 if path not in checkout:
                     missing.add(path)
                     state = AFFECTED
-                elif checkout[path] != key and version in {**self.blocks, **blocks}:
-                    if not set(checksums) <= {**self.blocks, **blocks}[version]:
+                elif checkout[path] != key and version in blocks:
+                    if not set(checksums) <= blocks[version]:
                         state = AFFECTED
                 elif checkout[path] != key:
                     statuses[paths.index(path)] |= (
@@ -78,39 +100,50 @@ class MiniServer:  # pylint: disable=too-many-instance-attributes
                     )
                     state = max(state, NOT_JUDGED) if state != AFFECTED else state
             if codec.file_of(name) in checkout:
-                by_file.setdefault(codec.file_of(name), []).append(
-                    (name, state, duration)
-                )
-        listed = {}
-        always = set(codec.unpack_strings(question.get("list", b"")))
+                by_file.setdefault(codec.file_of(name), {})[name] = (state, duration)
+        named, expected = {}, {}
+        collect = set(codec.unpack_strings(question.get("collect", b"")))
+        known = stable_tests = 0
         for path, tests in by_file.items():
-            states = {state for _, state, _ in tests}
-            status = (
-                ALL_STABLE
-                if states == {STABLE}
-                else SOME_TO_RUN
-                if STABLE in states
-                else ALL_TO_RUN
+            listed = self.lists.get((path, checkout[path]))
+            if listed is not None:
+                tests = {name: tests.get(name, (AFFECTED, 0.0)) for name in listed}
+            stable = [name for name, (state, _) in tests.items() if state == STABLE]
+            to_run = sorted(
+                (name, state, duration)
+                for name, (state, duration) in tests.items()
+                if state != STABLE
             )
-            statuses[paths.index(path)] |= status
-            if status == SOME_TO_RUN or path in always:
-                listed[paths.index(path)] = sorted(tests)
-        return codec.verdict_columns(
+            known, stable_tests = known + len(tests), stable_tests + len(stable)
+            index = paths.index(path)
+            if not stable:
+                statuses[index] |= RUN_ALL if tests else 0
+            elif not to_run and listed is not None and path not in collect:
+                statuses[index] |= SKIP
+            elif listed is not None:
+                statuses[index] |= COLLECT
+                named[index] = to_run
+                expected[index] = codec.names_digest(path, stable)
+            else:
+                statuses[index] |= COLLECT
+                named[index] = sorted(
+                    (name, state, duration) for name, (state, duration) in tests.items()
+                )
+        return codec.plan_columns(
             statuses,
-            listed,
+            named,
+            expected,
             paths=paths,
             missing=codec.pack_strings(sorted(missing)),
-            known_tests=sum(map(len, by_file.values())),
-            stable_tests=sum(
-                state == STABLE for tests in by_file.values() for _, state, _ in tests
-            ),
+            known_tests=known,
+            stable_tests=stable_tests,
             known_files=len(
                 {path for deps, _, _ in self.results.values() for path, _, _ in deps}
             ),
             settings=self.settings,
         )
 
-    def push(self, run, seq, facts):
+    def report(self, run, seq, facts):
         answer = self.answers.pop(0) if self.answers else codec.OK
         if isinstance(answer, Exception):
             raise answer
@@ -129,14 +162,13 @@ class MiniServer:  # pylint: disable=too-many-instance-attributes
                 for version, checksums in codec.blocks_of_fact(fact).items():
                     self.blocks[version] = set(checksums)
             elif fact["fact"] == "collected":
-                for path, (names, complete) in codec.collected_from(fact).items():
+                for path, (names, complete, key) in codec.collected_from(fact).items():
                     for name in names:
                         self.results.setdefault(
                             name, ([(path, b"never", [])], False, 0.0)
                         )
-                    for name in [n for n in self.results if codec.file_of(n) == path]:
-                        if complete and name not in names:
-                            del self.results[name]
+                    if complete and key:
+                        self.lists.setdefault((path, key), set()).update(names)
             elif fact["fact"] == "results":
                 fingerprints, tests = codec.results_from(fact)
                 for name, duration, failed, _, deps in tests:
@@ -206,19 +238,19 @@ def new_store(project, **kwargs):
 
 
 def ask(store, project, **kwargs):
-    return store.select(Question(ENVIRONMENT, SourceTree(str(project)), **kwargs))
+    return store.plan(Question(ENVIRONMENT, SourceTree(str(project)), **kwargs))
 
 
 def a_run(project, tests=None):
     """Ask, hand the facts of a run over, close: as the plugin does."""
     store = new_store(project)
-    verdict = ask(store, project)
+    plan = ask(store, project)
     facts = [{"fact": "run", "environment": ENVIRONMENT, "metadata": {}}]
     if tests:
         facts.append({"fact": "results", "tests": tests})
-    store.push(facts + [{"fact": "finish", "duration": 1.0, "select": True}])
+    store.report(facts + [{"fact": "finish", "duration": 1.0, "select": True}])
     store.close()
-    return store, verdict
+    return store, plan
 
 
 def result(store, **deps):
@@ -245,14 +277,14 @@ def last_question(project):
 def test_first_question_names_the_python_files_git_tracks(project):
     store = new_store(project)
 
-    verdict = ask(store, project)
+    plan = ask(store, project)
 
     paths, question = last_question(project)
     assert paths == ["a.py", "test_a.py"]
     assert "base" not in question and "block_paths" not in question
     assert (question["environment"], question["python"]) == ENVIRONMENT[:2]
-    assert verdict.files == {} and verdict.complete
-    assert len(store.run) == 16
+    assert question["run"] == store.run and len(store.run) == 16
+    assert plan.files == {} and plan.complete
 
 
 def test_next_question_sends_what_differs_with_its_blocks(project):
@@ -285,95 +317,104 @@ def test_server_that_lost_the_base_is_asked_in_full(project):
     a_run(project)
     project.server.checkouts.clear()
 
-    verdict = ask(new_store(project), project)
+    plan = ask(new_store(project), project)
 
     questions = project.server.questions[-2:]
     assert "base" in questions[0] and "base" not in questions[1]
     assert codec.unpack_strings(questions[1]["paths"]) == ["a.py", "test_a.py"]
-    assert not verdict.unknown_base
+    assert not plan.unknown_base
 
 
-def test_blocks_the_server_needs_and_files_it_misses_make_a_second_question(project):
+def results_of_a_run(project, **tests):
+    """A run of another machine that recorded these results; it knew only what git tracks."""
     first = new_store(project)
     ask(first, project)
-    first.push(
+    first.report(
         [
             {"fact": "run", "environment": ENVIRONMENT, "metadata": {}},
             {
                 "fact": "results",
                 "tests": {
-                    "test_a.py::test_add": result(
-                        first,
-                        test_a__py=[1],
-                        a__py=[2],
-                        untracked__py=[3],
-                        notes__txt=[4],
-                    )
+                    f"test_a.py::{name}": result(first, **deps)
+                    for name, deps in tests.items()
                 },
             },
         ]
     )
     first.close()
-    (project / get_data_file_path()).with_name(
-        get_data_file_path() + stores.STATE_SUFFIX
-    ).unlink()  # another machine: it knows only what git tracks
+    (project / (get_data_file_path() + stores.STATE_SUFFIX)).unlink()
+    return first
+
+
+def test_blocks_the_server_needs_and_files_it_misses_are_supplied(project):
+    results_of_a_run(
+        project,
+        test_add={
+            "test_a__py": [1],
+            "a__py": [2],
+            "untracked__py": [3],
+            "notes__txt": [4],
+        },
+    )
     (project / "a.py").write_text("def add(a, b):\n    return b + a\n")
     asked = len(project.server.questions)
 
     store = new_store(project)
-    verdict = ask(store, project)
+    plan = ask(store, project)
 
-    first_question, second_question = project.server.questions[asked:]
-    assert codec.unpack_strings(first_question["paths"]) == ["a.py", "test_a.py"]
-    assert codec.unpack_strings(second_question["paths"]) == [
+    # The question is not repeated: the evidence goes alone.
+    (question,) = project.server.questions[asked:]
+    ((challenge, evidence),) = project.server.supplied
+    assert codec.unpack_strings(question["paths"]) == ["a.py", "test_a.py"]
+    assert challenge in project.server.kept
+    assert codec.unpack_strings(evidence["paths"]) == ["notes.txt", "untracked.py"]
+    assert sorted(codec.blocks_from(evidence, "block_")) == [
         "a.py",
         "notes.txt",
-        "test_a.py",
         "untracked.py",
     ]
-    assert sorted(codec.blocks_from(second_question, "block_")) == [
-        "a.py",
-        "notes.txt",
-        "untracked.py",
-    ]
-    assert verdict.complete and verdict.tests == {}
-    assert verdict.files == {"test_a.py": ALL_TO_RUN}  # the block of a.py is gone
+    assert plan.complete and plan.tests == {}
+    assert plan.files == {"test_a.py": RUN_ALL}  # the block of a.py is gone
+    assert sorted(store.checkout) == ["a.py", "notes.txt", "test_a.py", "untracked.py"]
 
 
-def test_first_verdict_is_used_if_the_second_does_not_come(project):
-    first, _ = a_run(project)
-    first = new_store(project)
-    ask(first, project)
-    first.push(
-        [
-            {"fact": "run", "environment": ENVIRONMENT, "metadata": {}},
-            {
-                "fact": "results",
-                "tests": {
-                    "test_a.py::test_add": result(first, test_a__py=[1], a__py=[2]),
-                    "test_a.py::test_other": result(first, test_a__py=[1]),
-                },
-            },
-        ]
-    )
-    first.close()
+def test_question_that_the_server_did_not_keep_is_asked_again(project):
+    results_of_a_run(project, test_add={"test_a__py": [1], "a__py": [2]})
     (project / "a.py").write_text("def add(a, b):\n    return b + a\n")
-    (project / (get_data_file_path() + stores.STATE_SUFFIX)).unlink()
+    asked = len(project.server.questions)
+    project.server.kept = {}  # and it stays empty: another process answers `supply`
+    project.server.plan = lambda question: (
+        project.server.questions.append(question) or project.server._plan(question)
+    )
 
-    class OnlyOnce(MiniServer):
-        def select(self, question):
-            if self.questions:
-                raise OSError("timed out")
-            return super().select(question)
+    plan = ask(new_store(project), project)
 
-    project.server.__class__ = OnlyOnce
-    project.server.questions.clear()
-    verdict = ask(new_store(project), project)
+    first, again = project.server.questions[asked:]
+    assert "block_paths" not in first
+    assert sorted(codec.blocks_from(again, "block_")) == ["a.py"]
+    assert plan.complete and plan.files == {"test_a.py": RUN_ALL}
 
-    assert verdict.tests == {
-        "test_a.py::test_add": (NOT_JUDGED, pytest.approx(0.1)),
-        "test_a.py::test_other": (STABLE, pytest.approx(0.1)),
-    }
+
+def test_first_plan_is_used_if_the_better_one_does_not_come(project):
+    results_of_a_run(
+        project,
+        test_add={"test_a__py": [1], "a__py": [2]},
+        test_other={"test_a__py": [1]},
+    )
+    (project / "a.py").write_text("def add(a, b):\n    return b + a\n")
+
+    def no_answer(challenge, evidence):
+        raise OSError("timed out")
+
+    project.server.supply = no_answer
+    plan = ask(new_store(project), project)
+
+    # Safe as it is: the test the server could not judge runs.
+    assert plan.tests == {"test_a.py::test_add": (NOT_JUDGED, pytest.approx(0.1))}
+    assert plan.files == {"test_a.py": COLLECT}
+    # Nobody has listed the tests of test_a.py: the stable one comes by name.
+    assert plan.deselect == {"test_a.py::test_other": pytest.approx(0.1)}
+    assert plan.expected == {}
 
 
 def test_state_names_the_files_git_does_not_track_and_spares_reading_them(
@@ -381,7 +422,7 @@ def test_state_names_the_files_git_does_not_track_and_spares_reading_them(
 ):
     store = new_store(project)
     ask(store, project)
-    store.push(
+    store.report(
         [
             {"fact": "run", "environment": ENVIRONMENT, "metadata": {}},
             {
@@ -429,13 +470,13 @@ def test_facts_of_a_run(project):
     store = new_store(project)
     ask(store, project)
 
-    store.push(
+    store.report(
         [{"fact": "run", "environment": ENVIRONMENT, "metadata": {"ci": "true"}}]
     )
-    store.push(
+    store.report(
         [{"fact": "collected", "files": {"test_a.py": (["test_a.py::test_add"], True)}}]
     )
-    store.push(
+    store.report(
         [
             {
                 "fact": "results",
@@ -468,7 +509,7 @@ def test_facts_of_a_run(project):
     )
     assert codec.checkout_from(run_fact) == store.checkout
     assert (finish["duration"], finish["tests_all"]) == (2.5, 1)
-    assert finish["select_ms"] >= 0
+    assert finish["plan_ms"] >= 0
     assert list(server.results) == [
         "test_a.py::test_add"
     ]  # a name with a newline is not sent
@@ -478,7 +519,7 @@ def test_facts_of_a_run(project):
 def test_blocks_the_server_wants_go_with_the_facts(project):
     first = new_store(project)
     ask(first, project)
-    first.push(
+    first.report(
         [
             {"fact": "run", "environment": ENVIRONMENT, "metadata": {}},
             {
@@ -495,7 +536,7 @@ def test_blocks_the_server_wants_go_with_the_facts(project):
 
     store = new_store(project)
     ask(store, project)
-    store.push(
+    store.report(
         [
             {"fact": "run", "environment": ENVIRONMENT, "metadata": {}},
             {"fact": "finish", "duration": 1.0},
@@ -510,13 +551,13 @@ def test_blocks_the_server_wants_go_with_the_facts(project):
 @pytest.mark.parametrize(
     "error",
     [
-        Fault(1, "<class 'Exception'>:method \"select\" is not supported"),
-        AttributeError("select"),
+        Fault(1, "<class 'Exception'>:method \"plan\" is not supported"),
+        AttributeError("plan"),
     ],
     ids=["a server of the calls", "a database object"],
 )
 def test_server_without_protocol_2(project, error):
-    project.server.select_error = error
+    project.server.plan_error = error
 
     with pytest.raises(NotSupported):
         ask(new_store(project, url="http://testmon.invalid/"), project)
@@ -527,12 +568,12 @@ def test_server_without_protocol_2(project, error):
         ask(new_store(project, url="http://testmon.invalid/"), project)
     assert len(project.server.questions) == asked + isinstance(error, AttributeError)
     ask_another = new_store(project, url="http://other.invalid/")
-    project.server.select_error = None
+    project.server.plan_error = None
     assert ask(ask_another, project).complete
 
 
 def test_other_faults_are_failures(project):
-    project.server.select_error = Fault(1, "<class 'sqlite3.OperationalError'>:locked")
+    project.server.plan_error = Fault(1, "<class 'sqlite3.OperationalError'>:locked")
 
     with pytest.raises(stores.REMOTE_ERRORS):
         ask(new_store(project), project)
@@ -742,14 +783,14 @@ def test_question_and_facts_use_their_own_connections(http_server, project):
     )
     process_code.get_files_shas.cache_clear()
 
-    verdict = ask(store, project)
-    store.push([{"fact": "run", "environment": ENVIRONMENT, "metadata": {}}])
+    plan = ask(store, project)
+    store.report([{"fact": "run", "environment": ENVIRONMENT, "metadata": {}}])
     store.close()
 
-    assert verdict.complete
+    assert plan.complete
     assert [request[:2] for request in http_server.requests] == [
-        ("/q", "select"),
-        ("/w", "push"),
+        ("/q", "plan"),
+        ("/w", "report"),
     ]
     state = State(str(project / get_data_file_path()) + stores.STATE_SUFFIX)
     assert state.get("base", False) and sorted(state.get("checkout", {})) == [
@@ -780,6 +821,8 @@ def tmnet_run(pytester, request):
         return pytester.runpytest_inprocess(*args, *request.param, plugins=[Plugin()])
 
     run_with.server = server
+    # An xdist controller does not say how many tests its workers deselected.
+    run_with.deselected = lambda count: 0 if request.param else count
     return run_with
 
 
@@ -812,24 +855,78 @@ def test_file_pytest_is_started_for_has_its_stable_tests_deselected(
     tmnet_run, pytester
 ):
     tmnet_run("--testmon").assert_outcomes(passed=3)
-    pytester.makepyfile(
-        test_other="def test_other():\n    pass\n\ndef test_more():\n    pass\n\n"
-        "def test_new():\n    pass\n"
-    )
-    tmnet_run("--testmon").assert_outcomes(passed=3)  # the file changed: all its tests
 
-    # pytest collects the file it is started for; of its tests only the new one is not stable.
-    pytester.makepyfile(
-        test_other="def test_other():\n    pass\n\ndef test_more():\n    pass\n\n"
-        "def test_new():\n    pass\n\n# a comment changes no block\n"
-    )
-    del tmnet_run.server.results["test_other.py::test_new"]
+    # pytest collects the file it is started for. The plan names nothing to run there,
+    # and says what it expects the file to have.
     result = tmnet_run("--testmon", "test_other.py")
 
-    result.assert_outcomes(passed=1)
-    assert codec.unpack_strings(tmnet_run.server.questions[-1]["list"]) == [
+    result.assert_outcomes(deselected=tmnet_run.deselected(2))
+    assert codec.unpack_strings(tmnet_run.server.questions[-1]["collect"]) == [
         "test_other.py"
     ]
+
+
+def test_file_with_other_tests_than_the_plan_expects_runs(tmnet_run, pytester):
+    tmnet_run("--testmon").assert_outcomes(passed=3)
+    # The server takes test_other.py to have one test, and a client finds two: what the
+    # file collects depends on more than the file.
+    server = tmnet_run.server
+    del server.results["test_other.py::test_more"]
+    for names in server.lists.values():
+        names.discard("test_other.py::test_more")
+
+    tmnet_run("--testmon", "test_other.py").assert_outcomes(passed=2)
+
+    # The client said what it found: now the plan knows the file.
+    tmnet_run("--testmon", "test_other.py").assert_outcomes(
+        deselected=tmnet_run.deselected(2)
+    )
+
+
+def test_new_version_of_a_test_file_is_collected_once(tmnet_run, pytester):
+    tmnet_run("--testmon").assert_outcomes(passed=3)
+    # No block of test_other.py changes, so nothing has to run. But nobody has said yet
+    # which tests this version has.
+    pytester.makepyfile(
+        test_other="def test_other():\n    pass\n\ndef test_more():\n    pass\n# a comment\n"
+    )
+
+    first = tmnet_run("--testmon")
+    again = tmnet_run("--testmon")
+
+    first.assert_outcomes(deselected=tmnet_run.deselected(2))
+    again.assert_outcomes()  # not collected any more
+    assert len(tmnet_run.server.lists) == 3
+
+
+def test_new_test_in_a_file_nobody_listed_runs_alone(tmnet_run, pytester, monkeypatch):
+    cases = (
+        "import os\nimport pytest\n\n"
+        "@pytest.mark.parametrize('case', os.environ.get('CASES', 'a').split(','))\n"
+        "def test_case(case):\n    pass\n"
+    )
+    pytester.makepyfile(test_cases=cases)
+    tmnet_run("--testmon").assert_outcomes(passed=4)
+    # Another version of the file (a comment: no block changes) and a case more.
+    pytester.makepyfile(test_cases=cases + "# a comment\n")
+    monkeypatch.setenv("CASES", "a,b")
+
+    # Nobody has said which tests this version has: the plan names the stable one,
+    # and what pytest finds besides is new.
+    tmnet_run("--testmon").assert_outcomes(passed=1, deselected=tmnet_run.deselected(1))
+    tmnet_run("--testmon").assert_outcomes()  # now the list is there
+
+
+def test_tests_of_a_unittest_class_are_on_the_list_of_their_file(tmnet_run, pytester):
+    pytester.makepyfile(
+        test_case="import unittest\n\nclass TestCase(unittest.TestCase):\n"
+        "    def test_one(self):\n        pass\n"
+    )
+
+    tmnet_run("--testmon").assert_outcomes(passed=4)
+
+    assert {"test_case.py::TestCase::test_one"} in tmnet_run.server.lists.values()
+    tmnet_run("--testmon").assert_outcomes()  # no file is collected
 
 
 def test_test_that_failed_runs_again(tmnet_run, pytester):
@@ -839,11 +936,11 @@ def test_test_that_failed_runs_again(tmnet_run, pytester):
     tmnet_run("--testmon").assert_outcomes(failed=1)
 
 
-def test_no_verdict_means_testmondata_and_the_facts_are_still_sent(
+def test_no_plan_means_testmondata_and_the_facts_are_still_sent(
     tmnet_run, pytester, caplog
 ):
     server = tmnet_run.server
-    server.select_error = OSError("timed out")
+    server.plan_error = OSError("timed out")
 
     tmnet_run("--testmon").assert_outcomes(passed=3)
 
@@ -851,16 +948,16 @@ def test_no_verdict_means_testmondata_and_the_facts_are_still_sent(
     assert (pytester.path / get_data_file_path()).exists()
     assert "results" in server.kinds() and len(server.results) == 3
 
-    # The local data selects while the server gives no verdict ...
+    # The local data selects while the server gives no plan ...
     pytester.makepyfile(lib="def value():\n    return 2\n")
     tmnet_run("--testmon").assert_outcomes(passed=1)
     # ... and the server has what those runs found out.
-    server.select_error = None
+    server.plan_error = None
     tmnet_run("--testmon").assert_outcomes()
 
 
-def test_answer_that_is_no_verdict_means_testmondata(tmnet_run, pytester, caplog):
-    tmnet_run.server.select = lambda question: {"file_status": codec.pack(b"\x01" * 99)}
+def test_answer_that_is_no_plan_means_testmondata(tmnet_run, pytester, caplog):
+    tmnet_run.server.plan = lambda question: {"file_status": codec.pack(b"\x01" * 99)}
 
     tmnet_run("--testmon").assert_outcomes(passed=3)
 
@@ -887,7 +984,7 @@ def test_survey_notice_is_a_setting_of_the_project(tmnet_run):
     assert list(tmnet_run.server.settings) == ["last_survey_notification_date"]
 
 
-def test_savings_come_with_the_verdict(tmnet_run, pytester):
+def test_savings_come_with_the_plan(tmnet_run, pytester):
     tmnet_run("--testmon").assert_outcomes(passed=3)
     pytester.makepyfile(lib="def value():\n    return 2\n")
 
@@ -899,14 +996,14 @@ def test_savings_come_with_the_verdict(tmnet_run, pytester):
 
 
 class CountingCalls:
-    """A database of the calls (no select): counts them."""
+    """A database of the calls (no plan): counts them."""
 
     def __init__(self, datafile):
         self.database = testmon_core.db.DB(datafile)
         self.calls = []
 
     def __getattr__(self, name):
-        if name == "select":
+        if name == "plan":
             raise AttributeError(name)
         self.calls.append(name)
         return getattr(self.database, name)

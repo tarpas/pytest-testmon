@@ -2334,6 +2334,46 @@ class TestmonCollect:
             ]
         )
 
+    def test_unittest_method_that_never_ran_is_collected(self, local_remote):
+        # pytest does not make the tests of a TestCase from Python names, so test_2
+        # was not known after the first run. Its file, whose known tests were stable,
+        # was then not collected.
+        case = """
+            import unittest
+
+            class TestB(unittest.TestCase):
+                def test_1(self):
+                    pass
+
+                def test_2(self):
+                    {body}
+        """
+        local_remote.makepyfile(test_b=case.format(body="pass"))
+        local_remote.runpytest_inprocess("--testmon", "test_b.py::TestB::test_1")
+
+        local_remote.makepyfile(test_b=case.format(body="assert False"))
+        result = local_remote.runpytest_inprocess("--testmon")
+
+        # test_1 is deselected; an xdist controller does not say so.
+        outcomes = result.parseoutcomes()
+        assert outcomes["failed"] == 1 and "passed" not in outcomes
+
+    def test_test_that_pytest_was_not_started_for_is_collected(self, local_remote):
+        # As test_pytest_argument_deselect, in every flavour: an xdist controller
+        # hears from its workers only of the test pytest was started for.
+        local_remote.makepyfile(
+            test_a="def test_1():\n    pass\n\ndef test_2():\n    pass\n"
+        )
+        local_remote.runpytest_inprocess("--testmon", "test_a.py::test_1")
+
+        local_remote.makepyfile(
+            test_a="def test_1():\n    pass\n\ndef test_2():\n    assert False\n"
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+
+        outcomes = result.parseoutcomes()
+        assert outcomes["failed"] == 1 and "passed" not in outcomes
+
     def test_pytest_specified_test_noselect(self, local_remote):
         local_remote.makepyfile(
             test_a="""
