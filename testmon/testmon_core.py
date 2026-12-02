@@ -526,14 +526,27 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
             if module:
                 files_fshas[filename] = module.fs_fsha
 
-        # Compare the fshas from disk to the fshas in the database and get files
-        # where the fsha is not in database.
-        new_changed_file_data = self.db.fetch_unknown_files(files_fshas, self.exec_id)
+        files_mhashes = {}
+        while True:
+            # Compare the fshas from disk to the fshas in the database and get files
+            # where the fsha is not in database.
+            unknown = self.db.fetch_unknown_files(files_fshas, self.exec_id)
 
-        # Get the mhashes for the files from above
-        files_mhashes = collect_mhashes(self.source_tree, new_changed_file_data)
+            # Get the mhashes for the files from above
+            files_mhashes.update(
+                collect_mhashes(
+                    self.source_tree, [f for f in unknown if f not in files_mhashes]
+                )
+            )
+            # Reading a file for its mhashes shows if it changed since git was asked for
+            # its fsha. The storage keeps its verdict under the fsha, so it must get the
+            # fsha of what was read; it may then see other files as unknown.
+            if not self._take_fshas_of_what_was_read(files_fshas, unknown):
+                break
 
-        tests = self.db.determine_tests(self.exec_id, files_mhashes)
+        tests = self.db.determine_tests(
+            self.exec_id, {filename: files_mhashes[filename] for filename in unknown}
+        )
         affected_tests, self.failing_tests = tests["affected"], tests["failing"]
 
         self.all_files = set(self.db.filenames(self.exec_id))
@@ -552,6 +565,20 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         }
         self.stable_test_names = set(all_tests) - self.unstable_test_names
         self.stable_files = set(self.all_files) - self.unstable_files
+
+    def _take_fshas_of_what_was_read(self, files_fshas, filenames):
+        """Update files_fshas for the files that changed since git was asked; True if any."""
+        changed = False
+        for filename in filenames:
+            module = self.source_tree.get_file(filename)
+            fsha = module.fs_fsha if module else None
+            if files_fshas.get(filename) != fsha:
+                changed = True
+                if fsha is None:
+                    del files_fshas[filename]
+                else:
+                    files_fshas[filename] = fsha
+        return changed
 
     @property
     def avg_durations(self) -> dict:

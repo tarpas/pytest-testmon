@@ -239,7 +239,15 @@ class Module:
     @property
     def source_code(self):
         if self._source_code is None:
-            self._source_code = read_source_sha(Path(self.rootdir) / self.filename)[0]
+            # Not read so far, because git had its fsha. The file may have changed since
+            # git looked: the fsha and the blocks have to be of the same content.
+            source_bytes = read_bytes(Path(self.rootdir) / self.filename)
+            if source_bytes is None:
+                self._source_code, self.fs_fsha = "", None
+            else:
+                self._source_code, fsha = bytes_to_string_and_fsha(source_bytes)
+                if self.fs_fsha not in (fsha, git_blob_sha(source_bytes)):
+                    self.fs_fsha = fsha
         return self._source_code
 
     @property
@@ -247,13 +255,22 @@ class Module:
         return methods_to_checksums([block.checksum for block in self.blocks])
 
 
-def read_source_sha(filename: str):
-    source_bytes: Optional[bytes]
-
+def read_bytes(filename) -> Optional[bytes]:
     try:
         with open(filename, "rb") as file:
-            source_bytes = file.read()
+            return file.read()
     except FileNotFoundError:
+        return None
+
+
+def git_blob_sha(source_bytes: bytes) -> str:
+    """The hash git has for a file with these bytes, if it stores them as they are."""
+    return hashlib.sha1(b"blob %u\0" % len(source_bytes) + source_bytes).hexdigest()
+
+
+def read_source_sha(filename: str):
+    source_bytes = read_bytes(filename)
+    if source_bytes is None:
         return None, None
 
     source, fsha = bytes_to_string_and_fsha(source_bytes)

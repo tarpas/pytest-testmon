@@ -20,7 +20,9 @@ from testmon.testmon_core import (
     CHECKUMS_ARRAY_TYPE,
     is_python_file,
     TestmonCollector as CoreTestmon,
+    collect_mhashes,
 )
+from testmon import testmon_core
 from testmon.process_code import blob_to_checksums
 
 pytest_plugins = ("pytester",)
@@ -526,3 +528,54 @@ class TestSourceTree:
         testdir.makepyfile(__init__="")
         module = file_system.get_file("__init__.py")
         assert module._source_code == ""
+
+    def test_fsha_is_of_the_content_read(self, testdir, git_repo):
+        module = SourceTree(rootdir=testdir.tmpdir.strpath).get_file("testfile.py")
+        from_git = module.fs_fsha
+        assert module._source_code is None  # git has its fsha: no need to read it yet
+
+        changed = testdir.makepyfile(testfile="CHANGED = 'since git was asked'")
+        source, fsha = bytes_to_string_and_fsha(changed.read_binary())
+
+        assert module.method_checksums == Module(source_code=source).method_checksums
+        assert module.fs_fsha == fsha != from_git
+
+    def test_fsha_from_git_is_kept_for_the_same_content(self, testdir, git_repo):
+        # git has the hash of the bytes as they are: with \r\n, which testmon's own hash
+        # of a file leaves out.
+        testdir.tmpdir.join("crlf.py").write_binary(b"a = 1\r\n")
+        testdir.run("git", "-c", "core.autocrlf=false", "add", "crlf.py")
+        module = SourceTree(rootdir=testdir.tmpdir.strpath).get_file("crlf.py")
+        from_git = module.fs_fsha
+
+        assert module.source_code == "a = 1\n"
+        assert module.fs_fsha == from_git
+
+    def test_file_edited_while_the_run_starts(self, testdir, git_repo, monkeypatch):
+        passing, failing = "def f():\n    return 1\n", "def f():\n    return 22\n"
+        testdir.makepyfile(a=passing)
+        testdir.makepyfile(
+            test_a="import a\n\n\ndef test_a():\n    assert a.f() == 1\n"
+        )
+        testdir.run("git", "add", ".")
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+
+        testdir.makepyfile(a=failing)
+        testdir.run("git", "add", ".")  # git has the fsha of the failing a.py
+
+        def edited_after_git_was_asked(source_tree, filenames):
+            testdir.makepyfile(a=passing)
+            return collect_mhashes(source_tree, filenames)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(testmon_core, "collect_mhashes", edited_after_git_was_asked)
+            with CoreTestmonData.for_local_run(testdir.tmpdir.strpath) as td:
+                td.determine_stable()
+                # Judged with what was read. That must not be kept as the verdict on
+                # the a.py that git has.
+                assert td.unstable_test_names == set()
+
+        testdir.makepyfile(a=failing)
+        with CoreTestmonData.for_local_run(testdir.tmpdir.strpath) as td:
+            td.determine_stable()
+            assert td.unstable_test_names == {"test_a.py::test_a"}
