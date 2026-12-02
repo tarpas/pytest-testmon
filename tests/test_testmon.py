@@ -2908,9 +2908,7 @@ class TestPlusCov:
         with CoreTestmonData("") as td:
             result.stdout.fnmatch_lines(["*test_a.py       4      0   100%*"])
             checksums = blob_to_checksums(
-                td.db.con.execute("select method_checksums from file_fp").fetchone()[
-                    "method_checksums"
-                ]
+                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
             assert create_fingerprint_source("print(1928)", {1})[0] in checksums
 
@@ -2944,9 +2942,7 @@ class TestPlusCov:
         result.stdout.fnmatch_lines(["TOTAL           1      0   100%"])
         with CoreTestmonData("") as td:
             checksums = blob_to_checksums(
-                td.db.con.execute("select method_checksums from file_fp").fetchone()[
-                    "method_checksums"
-                ]
+                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
             assert create_fingerprint_source("print(1928)", {1})[0] in checksums
 
@@ -2977,9 +2973,7 @@ class TestPlusCov:
 
         with CoreTestmonData("") as td:
             checksums = blob_to_checksums(
-                td.db.con.execute("select method_checksums from file_fp").fetchone()[
-                    "method_checksums"
-                ]
+                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
             assert create_fingerprint_source("print(1928)", {1})[0] in checksums
 
@@ -3075,7 +3069,7 @@ class TestForcedFlag(object):
             assert (
                 2
                 == testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced IS NOT NULL"
+                    "SELECT count(*) FROM test WHERE forced IS NOT NULL"
                 ).fetchone()[0]
             )
 
@@ -3103,19 +3097,19 @@ class TestForcedFlag(object):
         with CoreTestmonData("") as testmon_data:
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced IS NULL"
+                    "SELECT count(*) FROM test WHERE forced IS NULL"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced == 0"
+                    "SELECT count(*) FROM test WHERE forced == 0"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced == 1"
+                    "SELECT count(*) FROM test WHERE forced == 1"
                 ).fetchone()[0]
                 == 0
             )
