@@ -25,11 +25,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ['3.11']
+        tox-env:
+          - pytest8-py311
+          - xdist-py311
+          - xdist-cov6-py311
+          - xdist-cov7-py311
+          - xdist-cov6-covmain-py311
         include:
-          - { os: ubuntu-latest, python-version: '3.11' }
-          - { os: ubuntu-latest, python-version: '3.14' }
-          - { os: ubuntu-latest, python-version: '3.15' }
-          - { os: windows-latest, python-version: '3.11' }
+          - { os: ubuntu-latest, python-version: '3.14', tox-env: pytest9-py314 }
+          - { os: ubuntu-latest, python-version: '3.15', tox-env: pytest9-py315 }
     steps:
     - uses: actions/checkout@v7
     - uses: actions/setup-python@v7
@@ -39,5 +45,5 @@ jobs:
       with:
         enable-cache: true
     - run: uv sync --locked
-    # tox-gh-actions picks the envs for this interpreter from [gh-actions] in tox.ini
-    - run: uv run tox
+    # Keep the plain pytest environments free of pytest-xdist.
+    - run: uv run tox -e ${{ matrix.tox-env }} -- ${{ startsWith(matrix.tox-env, 'xdist-') && '-n 2' || '' }} tests
