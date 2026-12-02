@@ -1,12 +1,39 @@
 class Transport:
     """A storage that results are written to, with the execution opened there."""
 
-    def __init__(self, database, exec_id):
+    def __init__(self, database, exec_id, stores_dependency_sets=False):
         self.database = database
         self.exec_id = exec_id
+        # A testmon.net server from before dependency sets gets them as plain dependencies.
+        self.stores_dependency_sets = stores_dependency_sets
 
-    def insert_test_file_fps(self, tests_deps_n_outcomes):
-        self.database.insert_test_file_fps(tests_deps_n_outcomes, self.exec_id)
+    def insert_test_file_fps(self, tests_deps_n_outcomes, dependency_sets=None):
+        """dependency_sets: {digest: [dependency records]}; a test refers to one with
+        deps_n_outcomes["dependency_set"] = digest. Only the sets in use are sent."""
+        digests = {
+            deps_n_outcomes["dependency_set"]
+            for deps_n_outcomes in tests_deps_n_outcomes.values()
+            if deps_n_outcomes.get("dependency_set")
+        }
+        if not digests:
+            self.database.insert_test_file_fps(tests_deps_n_outcomes, self.exec_id)
+        elif self.stores_dependency_sets:
+            self.database.insert_test_file_fps(
+                tests_deps_n_outcomes,
+                self.exec_id,
+                {digest: dependency_sets[digest] for digest in digests},
+            )
+        else:
+            flat = {}
+            for test_name, deps_n_outcomes in tests_deps_n_outcomes.items():
+                flat[test_name] = deps_n_outcomes = dict(deps_n_outcomes)
+                digest = deps_n_outcomes.pop("dependency_set", None)
+                if digest:
+                    deps_n_outcomes["deps"] = [
+                        *deps_n_outcomes["deps"],
+                        *dependency_sets[digest],
+                    ]
+            self.database.insert_test_file_fps(flat, self.exec_id)
 
     def delete_test_executions(self, test_names):
         self.database.delete_test_executions(test_names, self.exec_id)
@@ -27,9 +54,9 @@ class Transports:
     def __init__(self, transports):
         self.transports = transports
 
-    def insert_test_file_fps(self, tests_deps_n_outcomes):
+    def insert_test_file_fps(self, tests_deps_n_outcomes, dependency_sets=None):
         for transport in self.transports:
-            transport.insert_test_file_fps(tests_deps_n_outcomes)
+            transport.insert_test_file_fps(tests_deps_n_outcomes, dependency_sets)
 
     def delete_test_executions(self, test_names):
         for transport in self.transports:

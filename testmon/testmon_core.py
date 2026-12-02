@@ -40,8 +40,10 @@ from testmon.process_code import (
     create_fingerprint,
     methods_to_checksums,
     get_source_sha,
+    root_fingerprint,
     Module,
 )
+from testmon.imports import ImportGraph
 
 from testmon.common import DepsNOutcomes, TestExecutions
 from testmon.transports import Transport, Transports
@@ -340,6 +342,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         self.failing_tests = None
         self.failed_test_names = None
         self.transports = None
+        self.stores_dependency_sets = False
+        self.dependency_sets = {}  # digest -> dependency records
+        self._imports_digest = {}  # imported files -> digest
 
     @classmethod
     def for_local_run(  # pylint: disable=too-many-arguments
@@ -405,11 +410,17 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
     def _open_transports(self, mirror) -> Transports:
         """Write to the storage in use; with `mirror`, testmon.net also to .testmondata."""
-        transports = [Transport(self.db, self.exec_id)]
+        transports = [Transport(self.db, self.exec_id, self.stores_dependency_sets)]
         if mirror and isinstance(self.db, RemoteDB):
             local = db.DB(os.path.join(self.rootdir, get_data_file_path()))
             local_exec = local.initiate_execution(*self._initiate_args, {})
-            transports.append(Transport(local, local_exec["exec_id"]))
+            transports.append(
+                Transport(
+                    local,
+                    local_exec["exec_id"],
+                    bool(local_exec.get("dependency_sets")),
+                )
+            )
         return Transports(transports)
 
     def _close_storage(self):
@@ -436,6 +447,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         self.exec_id = result["exec_id"]
         self.system_packages_change = result["packages_changed"]
         self.files_of_interest = result["filenames"]
+        # A testmon.net server from before dependency sets gets them as plain dependencies.
+        self.stores_dependency_sets = bool(result.get("dependency_sets"))
 
     @classmethod
     def for_worker(  # pylint: disable=too-many-arguments
@@ -493,8 +506,11 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
     def all_tests(self):
         return self.db.all_test_executions(self.exec_id)
 
-    def get_tests_fingerprints(self, nodes_files_lines, reports) -> TestExecutions:
+    def get_tests_fingerprints(
+        self, nodes_files_lines, reports, nodes_imports=None
+    ) -> TestExecutions:
         test_executions_fingerprints = {}
+        nodes_imports = nodes_imports or {}
         for context in nodes_files_lines:
             deps_n_outcomes: DepsNOutcomes = {"deps": []}
 
@@ -510,6 +526,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
                             "method_checksums": fingerprint,
                         }
                     )
+            dependency_set = self.dependency_set(nodes_imports.get(context, ()))
+            if dependency_set:
+                deps_n_outcomes["dependency_set"] = dependency_set
 
             deps_n_outcomes.update(process_result(reports[context]))
             deps_n_outcomes["forced"] = context in self.stable_test_names and (
@@ -517,6 +536,42 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
             )
             test_executions_fingerprints[context] = deps_n_outcomes
         return test_executions_fingerprints
+
+    def dependency_set(self, imported_files):
+        """Digest of the dependency set for the modules a test imported without
+        executing a line there (see testmon.imports): the test depends on their
+        module-level code. Tests that executed the same files share the set, so
+        it is built once and stored once; None if there is nothing to depend on.
+        """
+        imported_files = tuple(imported_files)
+        if imported_files not in self._imports_digest:
+            records = []
+            for filename in imported_files:
+                module = self.source_tree.get_file(filename)
+                fingerprint = root_fingerprint(module) if module else None
+                if fingerprint:
+                    records.append(
+                        {
+                            "filename": filename,
+                            "mtime": module.mtime,
+                            "fsha": module.fs_fsha,
+                            "method_checksums": fingerprint,
+                        }
+                    )
+            digest = None
+            if records:
+                digest = hashlib.blake2b(
+                    repr(
+                        [
+                            (r["filename"], r["fsha"], r["method_checksums"])
+                            for r in records
+                        ]
+                    ).encode(),
+                    digest_size=16,
+                ).hexdigest()
+                self.dependency_sets[digest] = records
+            self._imports_digest[imported_files] = digest
+        return self._imports_digest[imported_files]
 
     def sync_db_fs_tests(self, retain):
         collected = retain.union(set(self.stable_test_names))
@@ -630,7 +685,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         return durations
 
     def save_test_execution_file_fps(self, test_executions_fingerprints):
-        self.transports.insert_test_file_fps(test_executions_fingerprints)
+        self.transports.insert_test_file_fps(
+            test_executions_fingerprints, self.dependency_sets
+        )
 
     def finish_execution(self, duration, select):
         self.transports.finish_execution(duration, select)
@@ -688,7 +745,12 @@ class TestmonCollector:
     coverage_stack: [Coverage] = []
 
     def __init__(
-        self, rootdir, testmon_labels=None, cov_plugin=None
+        self,
+        rootdir,
+        testmon_labels=None,
+        cov_plugin=None,
+        track_imports=True,
+        source_tree=None,
     ):  # TODO remove cov_plugin
         try:
             from testmon.testmon_core import (  # pylint: disable=import-outside-toplevel
@@ -701,6 +763,7 @@ class TestmonCollector:
         if testmon_labels is None:
             testmon_labels = {"singleprocess"}
         self.rootdir = rootdir
+        self.import_graph = ImportGraph(rootdir, source_tree) if track_imports else None
         self.testmon_labels = testmon_labels
         self.cov: Coverage = None
         self.sub_cov_file = None
@@ -828,6 +891,11 @@ class TestmonCollector:
             self.cov.start()
             self.batched_test_names = set()
         return nodes_files_lines
+
+    def nodes_imports(self, nodes_files_lines):
+        if self.import_graph is None:
+            return {}
+        return self.import_graph.nodes_imports(nodes_files_lines)
 
     def get_nodes_files_lines(self, dont_include):
         cov_data: CoverageData = self.cov.get_data()
