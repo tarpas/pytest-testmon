@@ -6,10 +6,12 @@ import sys
 import sysconfig
 import textwrap
 import zlib
+from base64 import b64encode
 from functools import lru_cache
 from collections import defaultdict
 import http.client
 import xmlrpc.client
+from urllib.parse import unquote, urlsplit
 from xml.parsers.expat import ExpatError
 from xmlrpc.client import ServerProxy
 
@@ -178,9 +180,10 @@ def collect_mhashes(source_tree, new_changed_file_data):
     return files_mhashes
 
 
-# Whatever a call to testmon.net can fail with: no connection, a reset, a timeout, TLS (all
-# OSError), an HTTP error such as 502 or a server-side exception (xmlrpc.client.Error), a broken
-# or non-XML response, a broken gzip response (zlib.error, EOFError; a bad header is an OSError).
+# Whatever a call to testmon.net can fail with: no connection, a reset, a timeout, TLS, a proxy
+# that refuses (all OSError), an HTTP error such as 502 or a server-side exception
+# (xmlrpc.client.Error), a broken or non-XML response, a broken gzip response (zlib.error,
+# EOFError; a bad header is an OSError).
 REMOTE_ERRORS = (
     OSError,
     xmlrpc.client.Error,
@@ -193,22 +196,55 @@ REMOTE_TIMEOUT = 60  # seconds, for the connect and for each read
 GZIP_THRESHOLD = 1024  # bytes; a larger request is sent compressed
 
 
+def environment_proxy(url):
+    """The HTTP proxy the environment sets for `url`: ("host:port", its headers), or None.
+
+    The variables are those of urllib: https_proxy or http_proxy by the scheme of `url`, and
+    no_proxy for the hosts to reach directly, in lower or upper case. The proxy settings of
+    macOS and Windows are not read, so a run that reaches testmon.net directly keeps doing so.
+    """
+    # imported here: only a run with --tmnet needs it
+    from urllib import request  # pylint: disable=import-outside-toplevel
+
+    server = urlsplit(url)
+    proxies = request.getproxies_environment()
+    proxy = proxies.get(server.scheme)
+    if not proxy or request.proxy_bypass_environment(server.hostname, proxies):
+        return None
+    proxy = urlsplit(proxy if "://" in proxy else f"//{proxy}")
+    headers = {}
+    if proxy.username:
+        credentials = unquote(f"{proxy.username}:{proxy.password or ''}").encode()
+        headers["Proxy-Authorization"] = f"Basic {b64encode(credentials).decode()}"
+    return f"{proxy.hostname}:{proxy.port or 80}", headers
+
+
 def timeout_transport(url, headers=()):
     """An xmlrpc transport for `url` that gives up after REMOTE_TIMEOUT instead of hanging.
 
-    ServerProxy ignores its own `headers` when given a transport, so they come here.
+    ServerProxy ignores its own `headers` when given a transport, so they come here. Behind
+    a proxy (see environment_proxy) the connection is a tunnel (CONNECT) for http too.
     """
     base = (
         xmlrpc.client.SafeTransport
         if url.startswith("https")
         else xmlrpc.client.Transport
     )
+    proxy = environment_proxy(url)
 
     class TimeoutTransport(base):
         gzip_requests = False  # set once the server announced that it reads them
 
         def make_connection(self, host):
-            connection = super().make_connection(host)
+            if proxy:
+                address, proxy_headers = proxy
+                server, server_headers, _ = self.get_host_info(host)
+                connection = super().make_connection(address)
+                self._extra_headers = server_headers  # super() took them from `address`
+                if not connection.sock:  # a new connection, not the one kept alive
+                    connection.set_tunnel(server, headers=proxy_headers)
+            else:
+                connection = super().make_connection(host)
             connection.timeout = REMOTE_TIMEOUT
             return connection
 
