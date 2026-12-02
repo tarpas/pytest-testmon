@@ -6,12 +6,26 @@ pytest_plugins = "pytester"
 class GetConfigPlugin:
     def pytest_configure(self, config):
         self.ignore_dependencies = config.getini("testmon_ignore_dependencies")
+        self.ignore_paths = config.getini("testmon_ignore_paths")
 
 
 def assert_one_two(td):
     get_config_plugin = GetConfigPlugin()
     td.runpytest_inprocess("-v", plugins=[get_config_plugin])
     assert get_config_plugin.ignore_dependencies == ["one", "two"]
+
+
+def test_ignore_paths_toml(testdir):
+    testdir.makefile(
+        ".toml",
+        pyproject="""
+                    [tool.pytest.ini_options]
+                    testmon_ignore_paths = ["tmp/*", "*_gen.py"]
+                    """,
+    )
+    get_config_plugin = GetConfigPlugin()
+    testdir.runpytest_inprocess("-v", plugins=[get_config_plugin])
+    assert get_config_plugin.ignore_paths == ["tmp/*", "*_gen.py"]
 
 
 def test_ignore_setup(testdir):
