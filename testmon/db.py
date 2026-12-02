@@ -142,7 +142,7 @@ class DB:  # pylint: disable=too-many-public-methods
 
         # The versions of the files on disk, as fetch_unknown_files got them. determine_tests
         # stores them with its verdicts.
-        self._files_fshas = {}
+        self._files_fshas = None
 
     def close(self):
         self.con.close()
@@ -188,11 +188,15 @@ class DB:  # pylint: disable=too-many-public-methods
         files_fshas: {filename: fsha} of the files on disk.
         """
         self._files_fshas = dict(files_fshas)
+        return [path for _, path in self._unknown_files(self.con, files_fshas)]
+
+    @staticmethod
+    def _unknown_files(con, files_fshas):
         return [
-            path
-            for path, fsha in self.con.execute(
+            (file_id, path)
+            for file_id, path, fsha in con.execute(
                 """
-                SELECT path, fsha FROM file f
+                SELECT id, path, fsha FROM file f
                 WHERE EXISTS (SELECT 1 FROM fp WHERE file_id = f.id)
                 """
             )
@@ -205,7 +209,7 @@ class DB:  # pylint: disable=too-many-public-methods
         files_mhashes: {filename: checksums of its blocks on disk, None for a missing file}
         of the files from fetch_unknown_files.
         """
-        files_fshas, self._files_fshas = self._files_fshas, {}
+        files_fshas, self._files_fshas = self._files_fshas, None
         with self._transaction(write=not self._readonly) as con:
             if not self._readonly:
                 con.execute(
@@ -215,7 +219,19 @@ class DB:  # pylint: disable=too-many-public-methods
                     """,
                     [exec_id],
                 )
-            stale = self._judge(con, files_mhashes, files_fshas)
+            stale = self._judge(con, files_mhashes, files_fshas or {})
+            if files_fshas is not None:
+                # A file that is unknown and was not judged here: another run stored its
+                # verdict on another content since fetch_unknown_files. This run has no
+                # checksums of it, so all its fingerprints count as stale.
+                for file_id, path in self._unknown_files(con, files_fshas):
+                    if path not in files_mhashes:
+                        stale.update(
+                            row[0]
+                            for row in con.execute(
+                                "SELECT id FROM fp WHERE file_id = ?", [file_id]
+                            )
+                        )
 
             affected = []
             if stale:
@@ -340,7 +356,7 @@ class DB:  # pylint: disable=too-many-public-methods
                     self._recorded_at(con, file, fsha)
                     key = (file[0], fingerprint_blob(record["method_checksums"]))
                     if key not in fps:
-                        fps[key] = self._fp_id(con, *key)
+                        fps[key] = self._fp_id(con, *key, holds=file[1] == fsha)
                     fp_ids.add(fps[key])
 
                 path, name = split_test_name(test_name)
@@ -397,20 +413,29 @@ class DB:  # pylint: disable=too-many-public-methods
         con.execute("UPDATE file SET fsha = ? WHERE id = ?", [file[1], file_id])
 
     @staticmethod
-    def _fp_id(con, file_id, checksums):
+    def _fp_id(con, file_id, checksums, holds):
+        """The id of the fingerprint, created if new. `holds`: it was taken from the
+        version of the file that fp.stale is about."""
         row = con.execute(
-            "SELECT id FROM fp WHERE file_id = ? AND checksums = ?",
+            "SELECT id, stale FROM fp WHERE file_id = ? AND checksums = ?",
             [file_id, checksums],
         ).fetchone()
         if row:
+            if row[1] and holds:
+                # Judged stale for this very version: an empty fingerprint, of a file
+                # without blocks. Judging cannot tell such a file from one with a syntax
+                # error; a test that ran with it can.
+                con.execute("UPDATE fp SET stale = 0 WHERE id = ?", [row[0]])
             return row[0]
         return con.execute(
             "INSERT INTO fp (file_id, checksums) VALUES (?, ?)", [file_id, checksums]
         ).lastrowid
 
     def delete_test_executions(self, test_names, exec_id):
+        if not test_names:
+            return
         with self._transaction() as con:
-            con.executemany(
+            deleted = con.executemany(
                 """
                 DELETE FROM test
                 WHERE environment_id = ?
@@ -418,8 +443,9 @@ class DB:  # pylint: disable=too-many-public-methods
                   AND name = ?
                 """,
                 [(exec_id, *split_test_name(test_name)) for test_name in test_names],
-            )
-            self._mark_unused_possible(con)
+            ).rowcount
+            if deleted:
+                self._mark_unused_possible(con)
 
     @staticmethod
     def _mark_unused_possible(con):

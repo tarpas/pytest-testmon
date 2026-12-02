@@ -120,6 +120,13 @@ class TestDeletions:
         assert count(db, "fp") == 1
         assert count(db, "file") == 2  # a.py and test_a.py, the file of test_g
 
+    def test_no_test_deleted(self, db, exec_id):
+        db.delete_test_executions([], exec_id)  # the plugin's call when no test is gone
+        db.delete_test_executions(["test_a.py::test_never_recorded"], exec_id)
+
+        # finish_execution has nothing to look for: no pass over all tests.
+        assert count(db, "metadata WHERE dataid LIKE '%unused_possible'") == 0
+
 
 @pytest.mark.usefixtures("f_and_g")
 class TestKilledRuns:
@@ -163,6 +170,38 @@ class TestFilesChangingWhileTestsRun:
         db.finish_execution(exec_id)
 
         assert start_run(db, exec_id) == (["a.py"], BOTH)
+
+
+@pytest.mark.usefixtures("f_and_g")
+class TestConcurrentRuns:
+    def test_other_run_judges_another_content_in_between(self, db, exec_id, datafile):
+        start_run(db, exec_id, G_CHANGED)
+        g_changed = Module(source_code=G_CHANGED).fs_fsha
+        # For this run a.py is known, and test_g affected.
+        assert db.fetch_unknown_files({"a.py": g_changed}, exec_id) == []
+        with DB(datafile) as other_run:  # it sees a.py as it was before
+            assert start_run(other_run, exec_id, F_AND_G) == (["a.py"], [])
+
+        # What is stored now is not about this run's a.py, and the run has no checksums
+        # to judge with: every test that depends on a.py is affected.
+        assert sorted(db.determine_tests(exec_id, {})["affected"]) == BOTH
+
+
+class TestEmptyModule:
+    """A module without blocks gives an empty fingerprint, and so does one with a syntax
+    error: a change of it affects its tests, as nothing tells the two apart."""
+
+    def test_comment_added(self, db, exec_id):
+        commented = "# a comment\n"
+        record(db, exec_id, "test_e.py::test_e", "", line=1, filename="empty.py")
+        db.finish_execution(exec_id)
+
+        changed = start_run(db, exec_id, commented, filename="empty.py")
+        assert changed == (["empty.py"], ["test_e.py::test_e"])
+        record(db, exec_id, "test_e.py::test_e", commented, line=1, filename="empty.py")
+        db.finish_execution(exec_id)
+
+        assert start_run(db, exec_id, commented, filename="empty.py") == ([], [])
 
 
 @pytest.mark.usefixtures("f_and_g")
