@@ -1,13 +1,15 @@
 """The local storage: one SQLite file (.testmondata) with the last result of every test.
 
-    environment  the packages the results of one --testmon-env are valid for
+    environment  the packages and the Python the results of one --testmon-env are valid for.
+                 Everything below belongs to one environment: the checksums of blocks come
+                 from the Python that parsed the file.
     fp           a fingerprint: the checksums of the blocks of one file that a test executed.
                  Tests that executed the same blocks share it. It is `stale` when the file
                  no longer has all of these blocks.
     file         a source file, and the version (fsha) of it that the `stale` flags of its
                  fingerprints were computed for
-    test         the outcome of a test in an environment and `deps`: the ids of its
-                 fingerprints, one for each file it depends on
+    test         the outcome of a test and `deps`: the ids of its fingerprints, one for
+                 each file it depends on
     metadata     counters and settings
 
 A test is affected by the changes when one of its fingerprints is stale. To judge a file
@@ -27,7 +29,7 @@ from contextlib import contextmanager
 from testmon.common import TestExecutions
 from testmon.process_code import CHECKUMS_ARRAY_TYPE
 
-DATA_VERSION = 16
+DATA_VERSION = 17
 
 DEPS_ARRAY_TYPE = "I"  # the fingerprint ids of a test, 32 bits each
 
@@ -48,13 +50,15 @@ SCHEMA = """
 
     CREATE TABLE file (
         id INTEGER PRIMARY KEY,
-        path TEXT NOT NULL UNIQUE,
-        fsha TEXT  -- the version fp.stale is true for; NULL: to be judged
+        environment_id INTEGER NOT NULL REFERENCES environment(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        fsha TEXT,  -- the version fp.stale is true for; NULL: to be judged
+        UNIQUE (environment_id, path)
     );
 
     CREATE TABLE fp (
         id INTEGER PRIMARY KEY,
-        file_id INTEGER NOT NULL,
+        file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
         checksums BLOB NOT NULL,  -- sorted, each once
         stale INTEGER NOT NULL DEFAULT 0,
         UNIQUE (file_id, checksums)
@@ -173,32 +177,40 @@ class DB:  # pylint: disable=too-many-public-methods
     #
     # Which tests are affected
     #
-    def all_filenames(self):
-        """The files that fingerprints exist for: a change of only these can affect a test."""
+    def all_filenames(self, exec_id=None):
+        """The files that fingerprints exist for, in the environment or in any: a change
+        of only these can affect a test."""
         return [
             row[0]
             for row in self.con.execute(
-                "SELECT path FROM file f WHERE EXISTS (SELECT 1 FROM fp WHERE file_id = f.id)"
+                """
+                SELECT DISTINCT path FROM file f
+                WHERE (environment_id = :exec_id OR :exec_id IS NULL)
+                  AND EXISTS (SELECT 1 FROM fp WHERE file_id = f.id)
+                """,
+                {"exec_id": exec_id},
             )
         ]
 
-    def fetch_unknown_files(self, files_fshas, exec_id) -> []:  # pylint: disable=unused-argument
+    def fetch_unknown_files(self, files_fshas, exec_id) -> []:
         """The files whose fingerprints have to be judged: not known in the version on disk.
 
         files_fshas: {filename: fsha} of the files on disk.
         """
         self._files_fshas = dict(files_fshas)
-        return [path for _, path in self._unknown_files(self.con, files_fshas)]
+        return [path for _, path in self._unknown_files(self.con, exec_id, files_fshas)]
 
     @staticmethod
-    def _unknown_files(con, files_fshas):
+    def _unknown_files(con, exec_id, files_fshas):
         return [
             (file_id, path)
             for file_id, path, fsha in con.execute(
                 """
                 SELECT id, path, fsha FROM file f
-                WHERE EXISTS (SELECT 1 FROM fp WHERE file_id = f.id)
-                """
+                WHERE environment_id = ?
+                  AND EXISTS (SELECT 1 FROM fp WHERE file_id = f.id)
+                """,
+                [exec_id],
             )
             if fsha is None or files_fshas.get(path) != fsha
         ]
@@ -219,12 +231,12 @@ class DB:  # pylint: disable=too-many-public-methods
                     """,
                     [exec_id],
                 )
-            stale = self._judge(con, files_mhashes, files_fshas or {})
+            stale = self._judge(con, exec_id, files_mhashes, files_fshas or {})
             if files_fshas is not None:
                 # A file that is unknown and was not judged here: another run stored its
                 # verdict on another content since fetch_unknown_files. This run has no
                 # checksums of it, so all its fingerprints count as stale.
-                for file_id, path in self._unknown_files(con, files_fshas):
+                for file_id, path in self._unknown_files(con, exec_id, files_fshas):
                     if path not in files_mhashes:
                         stale.update(
                             row[0]
@@ -261,12 +273,23 @@ class DB:  # pylint: disable=too-many-public-methods
 
         return {"affected": affected, "failing": failing}
 
-    def _judge(self, con, files_mhashes, files_fshas):
-        """Compute fp.stale for the given files; return the ids of all stale fingerprints."""
-        stale = {row[0] for row in con.execute("SELECT id FROM fp WHERE stale = 1")}
+    def _judge(self, con, exec_id, files_mhashes, files_fshas):
+        """Compute fp.stale for the given files of the environment; return the ids of all
+        its stale fingerprints."""
+        stale = {
+            row[0]
+            for row in con.execute(
+                """
+                SELECT fp.id FROM fp JOIN file f ON f.id = fp.file_id
+                WHERE fp.stale = 1 AND f.environment_id = ?
+                """,
+                [exec_id],
+            )
+        }
         for filename, mhashes in files_mhashes.items():
             file = con.execute(
-                "SELECT id, fsha FROM file WHERE path = ?", [filename]
+                "SELECT id, fsha FROM file WHERE environment_id = ? AND path = ?",
+                [exec_id, filename],
             ).fetchone()
             if file is None:
                 continue
@@ -311,12 +334,20 @@ class DB:  # pylint: disable=too-many-public-methods
             fp_ids = set(blob_ints(b"".join(all_deps), DEPS_ARRAY_TYPE))
             file_ids.update(
                 file_id
-                for fp_id, file_id in con.execute("SELECT id, file_id FROM fp")
+                for fp_id, file_id in con.execute(
+                    """
+                    SELECT fp.id, fp.file_id FROM file f JOIN fp ON fp.file_id = f.id
+                    WHERE f.environment_id = ?
+                    """,
+                    [exec_id],
+                )
                 if fp_id in fp_ids
             )
             return sorted(
                 path
-                for file_id, path in con.execute("SELECT id, path FROM file")
+                for file_id, path in con.execute(
+                    "SELECT id, path FROM file WHERE environment_id = ?", [exec_id]
+                )
                 if file_id in file_ids
             )
 
@@ -352,7 +383,7 @@ class DB:  # pylint: disable=too-many-public-methods
                         # did not run yet like this): nothing to judge later.
                         fp_ids = None
                         break
-                    file = self._file(con, files, record["filename"])
+                    file = self._file(con, files, exec_id, record["filename"])
                     self._recorded_at(con, file, fsha)
                     key = (file[0], fingerprint_blob(record["method_checksums"]))
                     if key not in fps:
@@ -364,7 +395,7 @@ class DB:  # pylint: disable=too-many-public-methods
                 rows.append(
                     (
                         exec_id,
-                        self._file(con, files, path)[0],
+                        self._file(con, files, exec_id, path)[0],
                         name,
                         deps_n_outcomes.get("duration", None),
                         1 if failed else 0,
@@ -380,14 +411,18 @@ class DB:  # pylint: disable=too-many-public-methods
             self._mark_unused_possible(con)
 
     @staticmethod
-    def _file(con, files, filename):
+    def _file(con, files, exec_id, filename):
         """[id, fsha] of the file, created if new; `files` remembers it for the transaction."""
         if filename not in files:
             row = con.execute(
-                "SELECT id, fsha FROM file WHERE path = ?", [filename]
+                "SELECT id, fsha FROM file WHERE environment_id = ? AND path = ?",
+                [exec_id, filename],
             ).fetchone()
             if row is None:
-                cursor = con.execute("INSERT INTO file (path) VALUES (?)", [filename])
+                cursor = con.execute(
+                    "INSERT INTO file (environment_id, path) VALUES (?, ?)",
+                    [exec_id, filename],
+                )
                 row = (cursor.lastrowid, None)
             files[filename] = list(row)
         return files[filename]
@@ -438,11 +473,19 @@ class DB:  # pylint: disable=too-many-public-methods
             deleted = con.executemany(
                 """
                 DELETE FROM test
-                WHERE environment_id = ?
-                  AND file_id = (SELECT id FROM file WHERE path = ?)
-                  AND name = ?
+                WHERE environment_id = :exec_id
+                  AND file_id = (
+                    SELECT id FROM file WHERE environment_id = :exec_id AND path = :path
+                  )
+                  AND name = :name
                 """,
-                [(exec_id, *split_test_name(test_name)) for test_name in test_names],
+                [
+                    dict(
+                        zip(("path", "name"), split_test_name(test_name)),
+                        exec_id=exec_id,
+                    )
+                    for test_name in test_names
+                ],
             ).rowcount
             if deleted:
                 self._mark_unused_possible(con)
@@ -673,12 +716,11 @@ class DB:  # pylint: disable=too-many-public-methods
                     (environment_name, system_packages, python_version),
                 )
                 new_environment_id = cursor.lastrowid
-                # Its tests go with it (ON DELETE CASCADE).
+                # Its files, fingerprints and tests go with it (ON DELETE CASCADE).
                 cursor.execute(
                     "DELETE FROM environment WHERE id = ?", (environment_id,)
                 )
                 environment_id = new_environment_id
-                self._mark_unused_possible(con)
 
             return environment_id, packages_changed
 
@@ -694,6 +736,6 @@ class DB:  # pylint: disable=too-many-public-methods
         )
         return {
             "exec_id": exec_id,
-            "filenames": self.all_filenames(),
+            "filenames": self.all_filenames(exec_id),
             "packages_changed": packages_changed,
         }

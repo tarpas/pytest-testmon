@@ -206,6 +206,9 @@ class TestEmptyModule:
 
 @pytest.mark.usefixtures("f_and_g")
 class TestTwoEnvironments:
+    """Each environment has its own fingerprints and judges for itself: the checksums of
+    blocks come from the Python that parsed the file, and environments can differ in it."""
+
     @pytest.fixture
     def other(self, db):
         """An environment where test_g ran with a.py as F_AND_G too."""
@@ -214,23 +217,34 @@ class TestTwoEnvironments:
         db.finish_execution(other)
         return other
 
-    def test_change_judged_in_one_affects_both(self, db, exec_id, other):
+    def test_each_judges_for_itself(self, db, exec_id, other):
         start_run(db, exec_id, G_CHANGED)
         record(db, exec_id, "test_a.py::test_g", G_CHANGED)
-        # The fingerprint of the old g is unused here, but `other` still has it.
         db.finish_execution(exec_id)
 
         assert start_run(db, exec_id, G_CHANGED) == ([], [])
-        assert start_run(db, other, G_CHANGED) == ([], ["test_a.py::test_g"])
+        assert start_run(db, other, G_CHANGED) == (["a.py"], ["test_a.py::test_g"])
+
+    def test_another_parser(self, db, exec_id, other):
+        # The comment changes no block for the Python of the first environment...
+        assert start_run(db, exec_id, COMMENTED) == (["a.py"], [])
+
+        # ...and is, say, a syntax error for the Python of the other: no blocks.
+        commented = Module(source_code=COMMENTED).fs_fsha
+        assert db.fetch_unknown_files({"a.py": commented}, other) == ["a.py"]
+        tests = db.determine_tests(other, {"a.py": []})
+        assert tests["affected"] == ["test_a.py::test_g"]
 
     def test_replaced_by_a_change_of_packages(self, db, exec_id, other):
         new_exec_id, changed = db.fetch_or_create_environment("default", "new", "3")
         assert changed and new_exec_id != exec_id
-        db.finish_execution(new_exec_id)
 
+        # Everything of the replaced environment is gone with it.
         assert db.all_test_executions(new_exec_id) == {}
+        assert db.all_filenames(new_exec_id) == []
         assert list(db.all_test_executions(other)) == ["test_a.py::test_g"]
         assert count(db, "test") == count(db, "fp") == 1
+        assert count(db, "file") == 2  # a.py and test_a.py of `other`
 
 
 class TestWhatIsStored:
