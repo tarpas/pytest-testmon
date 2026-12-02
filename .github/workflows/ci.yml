@@ -16,6 +16,8 @@ jobs:
     - uses: astral-sh/setup-uv@v7
       with:
         enable-cache: true
+        # same cache key as tox on ubuntu 3.11, which saves the fuller cache
+        save-cache: false
     - run: uv sync --locked
     - run: uv run ruff check testmon/ tests/
     - run: uv run ruff format --check testmon/ tests/
