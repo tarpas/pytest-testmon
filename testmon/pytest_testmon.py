@@ -172,6 +172,7 @@ def init_testmon_data(config: Config):
 
     url = config.getini("tmnet_url")
     rpc_proxy = None
+    connect = None
 
     if config.testmon_config.tmnet or getattr(config, "tmnet", None):
         rpc_proxy = getattr(config, "tmnet", None)
@@ -196,13 +197,23 @@ def init_testmon_data(config: Config):
                     "Please set it in pytest.ini, pyproject.toml, or as an environment variable. "
                 )
 
+            headers = [("x-api-key", tmnet_api_key.strip())]
             rpc_proxy = xmlrpc.client.ServerProxy(
                 url,
                 allow_none=True,
-                transport=timeout_transport(
-                    url, headers=[("x-api-key", tmnet_api_key.strip())]
-                ),
+                transport=timeout_transport(url, headers=headers),
             )
+
+            def connect(path, timeout):
+                """One more connection to the server, for a path of protocol 2: "q"
+                answers the question, "w" takes the facts."""
+                return xmlrpc.client.ServerProxy(
+                    url.rstrip("/") + "/" + path,
+                    allow_none=True,
+                    transport=timeout_transport(
+                        url, headers=headers, timeout=timeout, gzip_requests=True
+                    ),
+                )
 
     testmon_data: TestmonData = TestmonData.for_local_run(
         rootdir=str(config.rootpath),
@@ -210,9 +221,21 @@ def init_testmon_data(config: Config):
         environment=environment,
         system_packages=system_packages,
         mirror=config.getoption("tmnet_mirror"),
+        connect=connect,
+        url=url if rpc_proxy else None,
     )
-    testmon_data.determine_stable()
+    testmon_data.determine_stable(explicit_files(config))
     config.testmon_data = testmon_data
+
+
+def explicit_files(config):
+    """The files pytest was started for, relative to the rootdir."""
+    files = set()
+    for arg in config.args:
+        path = os.path.join(str(config.invocation_params.dir), str(arg).split("::")[0])
+        if os.path.isfile(path):
+            files.add(cached_relpath(path, str(config.rootpath)))
+    return files
 
 
 def get_running_as(config):
@@ -293,7 +316,6 @@ def pytest_report_header(config):
 
     if tm_conf.collect or tm_conf.select:
         unstable_files = getattr(config.testmon_data, "unstable_files", set())
-        stable_files = getattr(config.testmon_data, "stable_files", set())
         environment = config.testmon_data.environment
 
         tm_conf.message += changed_message(
@@ -301,12 +323,12 @@ def pytest_report_header(config):
             environment,
             config.testmon_data.system_packages_change,
             tm_conf.select,
-            stable_files,
+            config.testmon_data.unchanged_files,
             unstable_files,
         )
 
         show_survey_notification = True
-        last_notification_date = config.testmon_data.db.fetch_attribute(
+        last_notification_date = config.testmon_data.setting(
             "last_survey_notification_date"
         )
         if last_notification_date:
@@ -314,11 +336,11 @@ def pytest_report_header(config):
             if date.today() - last_notification_date < SURVEY_NOTIFICATION_INTERVAL:
                 show_survey_notification = False
             else:
-                config.testmon_data.db.write_attribute(
+                config.testmon_data.set_setting(
                     "last_survey_notification_date", date.today().isoformat()
                 )
         else:
-            config.testmon_data.db.write_attribute(
+            config.testmon_data.set_setting(
                 "last_survey_notification_date", date.today().isoformat()
             )
 
@@ -335,7 +357,7 @@ def changed_message(
     environment,
     packages_change,
     should_select,
-    stable_files,
+    unchanged_files,
     unstable_files,
 ):
     message = ""
@@ -351,7 +373,7 @@ def changed_message(
                 "The packages installed in your Python environment have been changed. "
                 "All tests have to be re-executed. "
                 if packages_change
-                else f"changed files: {changed_files_msg}, unchanged files: {len(stable_files)}, "
+                else f"changed files: {changed_files_msg}, unchanged files: {unchanged_files}, "
             )
     if config.testmon_data.environment:
         message += f"environment: {environment}"
@@ -394,7 +416,12 @@ class TestmonCollect:
             "controller",
         )
         if should_sync:
-            config.testmon_data.sync_db_fs_tests(retain=set(self.raw_test_names))
+            # The names are from before any deselection; only an argument that names a
+            # test or a class keeps pytest from collecting the rest of the file.
+            config.testmon_data.sync_db_fs_tests(
+                retain=set(self.raw_test_names),
+                complete=not any("::" in arg for arg in config.args),
+            )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
@@ -470,6 +497,7 @@ class TestmonXdistSync:
             )
             self._selection = {
                 "deselected_files": list(select.deselected_files),
+                "unlisted_files": list(select.unlisted_files),
                 "deselected_tests": list(select.deselected_tests),
                 "avg_durations": dict(select.avg_durations),
             }
@@ -479,7 +507,23 @@ class TestmonXdistSync:
     def pytest_xdist_node_collection_finished(self, node, ids):  # pylint: disable=invalid-name
         self.await_nodes += -1
         if self.await_nodes == 0 and self.sync:
-            node.config.testmon_data.sync_db_fs_tests(retain=set(ids))
+            # `ids` are what the worker is left with after every deselection: whole
+            # files only if nothing but testmon deselected.
+            node.config.testmon_data.sync_db_fs_tests(
+                retain=set(ids), complete=not narrowed(node.config)
+            )
+
+
+def narrowed(config):
+    """Whether pytest was asked for a part of the tests of the files it collects."""
+    option = config.option
+    return bool(
+        getattr(option, "keyword", None)
+        or getattr(option, "markexpr", None)
+        or getattr(option, "deselect", None)
+        or getattr(option, "lf", None)
+        or any("::" in arg for arg in config.args)
+    )
 
 
 def sort_items_by_duration(items, avg_durations) -> None:
@@ -511,15 +555,21 @@ class TestmonSelect:
         # Sets: both are looked up once per collected file or test (issue #292).
         if selection is not None:
             self.deselected_files = set(selection["deselected_files"])
+            self.unlisted_files = set(selection["unlisted_files"])
             self.deselected_tests = set(selection["deselected_tests"])
             self._avg_durations = defaultdict(int, selection["avg_durations"])
             return
 
-        failing_test_names = testmon_data.failed_test_names
-        failing_files = {home_file(test_name) for test_name in failing_test_names}
-
-        self.deselected_files = testmon_data.stable_files - failing_files
-        self.deselected_tests = testmon_data.stable_test_names - failing_test_names
+        # A file whose known tests are all stable is not collected; of a file with tests
+        # to run, the stable ones are deselected. A test that failed runs again.
+        # pytest collects a stable file all the same if it was started for it. Then its
+        # stable tests are deselected by name, or all of them where the names are not
+        # known (testmon.net lists the tests of files with tests to run).
+        self.deselected_files = set(testmon_data.skip_files)
+        self.unlisted_files = set(testmon_data.unlisted_files)
+        self.deselected_tests = (
+            testmon_data.stable_test_names - testmon_data.failed_test_names
+        )
 
     @property
     def avg_durations(self):
@@ -538,7 +588,10 @@ class TestmonSelect:
         selected = []
         deselected = []
         for item in items:
-            if item.nodeid in self.deselected_tests:
+            if (
+                item.nodeid in self.deselected_tests
+                or home_file(item.nodeid) in self.unlisted_files
+            ):
                 deselected.append(item)
             else:
                 selected.append(item)
@@ -556,7 +609,9 @@ class TestmonSelect:
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
-        if len(self.deselected_tests) and exitstatus == ExitCode.NO_TESTS_COLLECTED:
+        if (
+            self.deselected_tests or self.deselected_files
+        ) and exitstatus == ExitCode.NO_TESTS_COLLECTED:
             session.exitstatus = ExitCode.OK
 
     @pytest.hookimpl(trylast=True)

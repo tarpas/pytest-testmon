@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 
+from testmon import codec
 from testmon.common import git_heads
 from testmon.testmon_core import TestmonData
 
@@ -94,18 +95,61 @@ def test_git_heads_without_git(tmp_path, monkeypatch):
     assert git_heads(str(tmp_path)) == []
 
 
+class Protocol2Server:
+    """Stands in for the proxy of a testmon.net that knows nothing yet."""
+
+    def __init__(self):
+        self.pushed = []
+
+    def select(self, question):
+        paths = sorted(codec.checkout_from(question))
+        return codec.verdict_columns(bytes(len(paths)), {}, paths=paths)
+
+    def push(self, run, seq, facts):
+        self.pushed.extend(facts)
+        return codec.OK
+
+    def close(self):
+        pass
+
+
 @pytest.mark.parametrize("merged", ["detached"], indirect=True)
 def test_heads_go_to_testmon_net_only(merged, monkeypatch):
     directory, heads = merged
-    proxy = mock.Mock()
+    server = Protocol2Server()
+    with TestmonData.for_local_run(
+        str(directory), database=server, system_packages="", python_version="3.11"
+    ) as testmon_data:
+        testmon_data.determine_stable()
+    assert server.pushed[0]["fact"] == "run"
+    assert server.pushed[0]["git_heads"].split("\n") == heads
+
+    # A server without protocol 2 gets them with the call that opens the run.
+    proxy = mock.Mock(
+        spec=[
+            "initiate_execution",
+            "fetch_unknown_files",
+            "determine_tests",
+            "filenames",
+            "all_test_executions",
+            "fetch_attribute",
+            "close",
+        ]
+    )
     proxy.initiate_execution.return_value = {
         "exec_id": 1,
         "packages_changed": False,
         "filenames": [],
     }
+    proxy.fetch_unknown_files.return_value = []
+    proxy.determine_tests.return_value = {"affected": [], "failing": []}
+    proxy.filenames.return_value = []
+    proxy.all_test_executions.return_value = {}
+    proxy.fetch_attribute.return_value = None
     with TestmonData.for_local_run(
         str(directory), database=proxy, system_packages="", python_version="3.11"
-    ):
+    ) as testmon_data:
+        testmon_data.determine_stable()
         metadata = proxy.initiate_execution.call_args.args[3]
     assert metadata["git_heads"] == heads
     assert metadata["git_head_sha"] == heads[0]

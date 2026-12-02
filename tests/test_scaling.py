@@ -53,10 +53,12 @@ def test_selection_sent_to_xdist_worker_is_looked_up_in_sets():
         testmon_data=None,
         selection={
             "deselected_files": ["test_a.py"],
+            "unlisted_files": ["test_b.py"],
             "deselected_tests": ["test_a.py::test_1"],
             "avg_durations": {},
         },
     )
 
     assert select.deselected_files == {"test_a.py"}
+    assert select.unlisted_files == {"test_b.py"}
     assert select.deselected_tests == {"test_a.py::test_1"}
