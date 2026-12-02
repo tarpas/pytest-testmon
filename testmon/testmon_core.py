@@ -15,8 +15,6 @@ from urllib.parse import unquote, urlsplit
 from xml.parsers.expat import ExpatError
 from xmlrpc.client import ServerProxy
 
-from typing import TypeVar
-
 try:
     from pytest_cov.plugin import CovPlugin
 except ImportError:
@@ -36,7 +34,6 @@ from testmon.common import (
 )
 
 from testmon.process_code import (
-    match_fingerprint,
     create_fingerprint,
     methods_to_checksums,
     get_source_sha,
@@ -45,8 +42,6 @@ from testmon.process_code import (
 
 from testmon.common import DepsNOutcomes, TestExecutions
 from testmon.transports import Transport, Transports
-
-T = TypeVar("T")
 
 TEST_BATCH_SIZE = 250
 
@@ -96,8 +91,6 @@ class SourceTree:
       (if the file was once read, let's use the on memory
       copy for further operations. Also caches the mtime.)
     - store rootdir and convert between relative and absolute paths
-    - implement the check if the file is changed based on mtime, fsha.
-    - implement the ckeck if the node is stable based on fingerprint
     - mockability (unit tests without filesystem, check if the file is changed
       based on mtime, fsha)
     """
@@ -126,45 +119,6 @@ class SourceTree:
             else:
                 self.cache[filename] = None
         return self.cache[filename]
-
-
-def check_mtime(file_system: SourceTree, record):
-    absfilename = os.path.join(file_system.rootdir, record["filename"])
-
-    cache_module = file_system.cache.get(record["filename"], None)
-    try:
-        fs_mtime = cache_module.mtime if cache_module else os.path.getmtime(absfilename)
-    except OSError:
-        return False
-    return record["mtime"] == fs_mtime
-
-
-def check_fsha(file_system, record):
-    cache_module = file_system.get_file(record["filename"])
-    fs_fsha = cache_module.fs_fsha if cache_module else None
-
-    return record["fsha"] == fs_fsha
-
-
-def check_fingerprint(
-    disk, record: db.ChangedFileData
-):  # filename name method_fshas id failed
-    file = record[0]
-    fingerprint = record[2]
-
-    module = disk.get_file(file)
-    return module and match_fingerprint(module, fingerprint)
-
-
-def split_filter(disk, function, records: [T]) -> ([T], [T]):
-    first = []
-    second = []
-    for record in records:
-        if function(disk, record):
-            first.append(record)
-        else:
-            second.append(record)
-    return first, second
 
 
 @lru_cache(maxsize=1000)
@@ -572,14 +526,27 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
             if module:
                 files_fshas[filename] = module.fs_fsha
 
-        # Compare the fshas from disk to the fshas in the database and get files
-        # where the fsha is not in database.
-        new_changed_file_data = self.db.fetch_unknown_files(files_fshas, self.exec_id)
+        files_mhashes = {}
+        while True:
+            # Compare the fshas from disk to the fshas in the database and get files
+            # where the fsha is not in database.
+            unknown = self.db.fetch_unknown_files(files_fshas, self.exec_id)
 
-        # Get the mhashes for the files from above
-        files_mhashes = collect_mhashes(self.source_tree, new_changed_file_data)
+            # Get the mhashes for the files from above
+            files_mhashes.update(
+                collect_mhashes(
+                    self.source_tree, [f for f in unknown if f not in files_mhashes]
+                )
+            )
+            # Reading a file for its mhashes shows if it changed since git was asked for
+            # its fsha. The storage keeps its verdict under the fsha, so it must get the
+            # fsha of what was read; it may then see other files as unknown.
+            if not self._take_fshas_of_what_was_read(files_fshas, unknown):
+                break
 
-        tests = self.db.determine_tests(self.exec_id, files_mhashes)
+        tests = self.db.determine_tests(
+            self.exec_id, {filename: files_mhashes[filename] for filename in unknown}
+        )
         affected_tests, self.failing_tests = tests["affected"], tests["failing"]
 
         self.all_files = set(self.db.filenames(self.exec_id))
@@ -598,6 +565,20 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         }
         self.stable_test_names = set(all_tests) - self.unstable_test_names
         self.stable_files = set(self.all_files) - self.unstable_files
+
+    def _take_fshas_of_what_was_read(self, files_fshas, filenames):
+        """Update files_fshas for the files that changed since git was asked; True if any."""
+        changed = False
+        for filename in filenames:
+            module = self.source_tree.get_file(filename)
+            fsha = module.fs_fsha if module else None
+            if files_fshas.get(filename) != fsha:
+                changed = True
+                if fsha is None:
+                    del files_fshas[filename]
+                else:
+                    files_fshas[filename] = fsha
+        return changed
 
     @property
     def avg_durations(self) -> dict:
@@ -637,20 +618,6 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
     def fetch_saving_stats(self, select):
         return self.db.fetch_saving_stats(self.exec_id, select)
-
-
-def get_new_mtimes(filesystem, hits):
-    """hits: [(filename, _, _, fingerprint_id)]"""
-    try:
-        for hit in hits:
-            module = filesystem.get_file(hit[0])
-            if module:
-                yield module.mtime, module.fs_fsha, hit[3]
-    except KeyError:
-        for hit in hits:
-            module = filesystem.get_file(hit["filename"])
-            if module:
-                yield module.mtime, module.fs_fsha, hit["fingerprint_id"]
 
 
 def get_test_execution_class_name(node_id):
