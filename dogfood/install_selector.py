@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import configparser
 import re
 import subprocess
 import sys
@@ -107,11 +108,11 @@ def main():
     args = parser.parse_args()
     pip = [sys.executable, "-m", "pip"]
     with tempfile.TemporaryDirectory() as temp:
-        project = (
-            "pytest-testmon"
-            if args.source == "release"
-            else Path(__file__).resolve().parents[1]
-        )
+        project = Path(__file__).resolve().parents[1]
+        if args.source == "release":
+            config = configparser.ConfigParser(interpolation=None)
+            config.read(project / "tox.ini", encoding="utf-8")
+            project = "pytest-testmon==" + config["dogfood"]["release"]
         subprocess.run([*pip, "wheel", "--no-deps", "-w", temp, project], check=True)
         (original,) = Path(temp).glob("*.whl")
         selector = build_selector(original)
