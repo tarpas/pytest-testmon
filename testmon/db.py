@@ -444,26 +444,28 @@ class DB:  # pylint: disable=too-many-public-methods
     @staticmethod
     def _delete_unused(con):
         """Delete the fingerprints that no test has, and the files that nothing refers to."""
-        file_ids = set()
-        all_deps = []
-        for file_id, deps in con.execute("SELECT file_id, deps FROM test"):
-            file_ids.add(file_id)
-            if deps:
-                all_deps.append(deps)
-        fp_ids = set(blob_ints(b"".join(all_deps), DEPS_ARRAY_TYPE))
-        unused_fps = []
-        for fp_id, file_id in con.execute("SELECT id, file_id FROM fp").fetchall():
-            if fp_id in fp_ids:
-                file_ids.add(file_id)
-            else:
-                unused_fps.append((fp_id,))
-        unused_files = [
-            (file_id,)
-            for (file_id,) in con.execute("SELECT id FROM file").fetchall()
-            if file_id not in file_ids
+        cursor = con.cursor()
+        cursor.row_factory = (
+            None  # plain tuples: all tests and fingerprints are read here
+        )
+        all_deps = [
+            deps
+            for (deps,) in cursor.execute(
+                "SELECT deps FROM test WHERE deps IS NOT NULL"
+            )
         ]
-        con.executemany("DELETE FROM fp WHERE id = ?", unused_fps)
-        con.executemany("DELETE FROM file WHERE id = ?", unused_files)
+        used = set(blob_ints(b"".join(all_deps), DEPS_ARRAY_TYPE))
+        unused = {fp_id for (fp_id,) in cursor.execute("SELECT id FROM fp")} - used
+        cursor.executemany(
+            "DELETE FROM fp WHERE id = ?", [(fp_id,) for fp_id in sorted(unused)]
+        )
+        cursor.execute(
+            """
+            DELETE FROM file
+            WHERE id NOT IN (SELECT file_id FROM fp)
+              AND id NOT IN (SELECT file_id FROM test)
+            """
+        )
 
     #
     # Savings
