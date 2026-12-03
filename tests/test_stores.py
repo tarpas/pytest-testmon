@@ -44,8 +44,8 @@ class MiniServer:  # pylint: disable=too-many-instance-attributes
         self.checkouts = {}  # digest: checkout
         self.settings = {}
         self.questions = []  # as `plan` got them
-        self.supplied = []  # (challenge, evidence) as `supply` got them
-        self.kept = {}  # challenge: the question that waits for evidence
+        self.refined = []  # (ticket, evidence) as `refine` got them
+        self.kept = {}  # ticket: the question that waits for evidence
         self.batches = []  # (run, seq, [the facts' kinds])
         self.facts = []
         self.answers = []  # what the next calls of report answer, or raise
@@ -57,15 +57,15 @@ class MiniServer:  # pylint: disable=too-many-instance-attributes
             raise self.plan_error
         answer = self._plan(question)
         if codec.asks_for_evidence(answer):
-            answer["challenge"] = bytes([len(self.kept) + 1]) * codec.HASH_BYTES
-            self.kept[answer["challenge"]] = question
+            answer["ticket"] = bytes([len(self.kept) + 1]) * codec.HASH_BYTES
+            self.kept[answer["ticket"]] = question
         return answer
 
-    def supply(self, challenge, evidence):
-        self.supplied.append((challenge, evidence))
-        if challenge not in self.kept:
-            return {"unknown_challenge": True}
-        return self._plan(codec.supplied(self.kept[challenge], evidence))
+    def refine(self, ticket, evidence):
+        self.refined.append((ticket, evidence))
+        if ticket not in self.kept:
+            return {"unknown_ticket": True}
+        return self._plan(codec.with_evidence(self.kept[ticket], evidence))
 
     def _plan(self, question):  # pylint: disable=too-many-locals
         checkout = codec.checkout_from(question, self.checkouts.get)
@@ -346,7 +346,7 @@ def results_of_a_run(project, **tests):
     return first
 
 
-def test_blocks_the_server_needs_and_files_it_misses_are_supplied(project):
+def test_blocks_the_server_needs_and_files_it_misses_go_as_evidence(project):
     results_of_a_run(
         project,
         test_add={
@@ -364,9 +364,9 @@ def test_blocks_the_server_needs_and_files_it_misses_are_supplied(project):
 
     # The question is not repeated: the evidence goes alone.
     (question,) = project.server.questions[asked:]
-    ((challenge, evidence),) = project.server.supplied
+    ((ticket, evidence),) = project.server.refined
     assert codec.unpack_strings(question["paths"]) == ["a.py", "test_a.py"]
-    assert challenge in project.server.kept
+    assert ticket in project.server.kept
     assert codec.unpack_strings(evidence["paths"]) == ["notes.txt", "untracked.py"]
     assert sorted(codec.blocks_from(evidence, "block_")) == [
         "a.py",
@@ -382,7 +382,7 @@ def test_question_that_the_server_did_not_keep_is_asked_again(project):
     results_of_a_run(project, test_add={"test_a__py": [1], "a__py": [2]})
     (project / "a.py").write_text("def add(a, b):\n    return b + a\n")
     asked = len(project.server.questions)
-    project.server.kept = {}  # and it stays empty: another process answers `supply`
+    project.server.kept = {}  # and it stays empty: another process answers `refine`
     project.server.plan = lambda question: (
         project.server.questions.append(question) or project.server._plan(question)
     )
@@ -403,10 +403,10 @@ def test_first_plan_is_used_if_the_better_one_does_not_come(project):
     )
     (project / "a.py").write_text("def add(a, b):\n    return b + a\n")
 
-    def no_answer(challenge, evidence):
+    def no_answer(ticket, evidence):
         raise OSError("timed out")
 
-    project.server.supply = no_answer
+    project.server.refine = no_answer
     plan = ask(new_store(project), project)
 
     # Safe as it is: the test the server could not judge runs.

@@ -17,7 +17,7 @@ The stores:
     CallsStore   the calls of db.DB behind the two methods: the local .testmondata, in
                  process, and a testmon.net that does not have protocol 2
     RemoteStore  protocol 2 of testmon.net (testmon/codec.py has its messages): one
-                 question, the evidence the server asks for (`supply`), and a Sender
+                 question, the evidence the server asks for (`refine`), and a Sender
                  that hands the facts over beside the tests
 """
 
@@ -458,7 +458,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
                     more.add(path)
             if more:
                 try:
-                    plan = self._supply(plan.challenge, more, blocks_of, started)
+                    plan = self._refine(plan.ticket, more, blocks_of, started)
                 except REMOTE_ERRORS as exc:
                     logger.debug("%r: the first plan of testmon.net is used", exc)
         self.answer = plan
@@ -519,13 +519,13 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             self._call("plan", question, started=started), checkout, blocks
         )
 
-    def _supply(self, challenge, more, blocks_of, started):
+    def _refine(self, ticket, more, blocks_of, started):
         """The plan again, with the blocks of the files in `more`. The server kept the
-        question under `challenge`, so only the evidence goes: the blocks, and the
+        question under `ticket`, so only the evidence goes: the blocks, and the
         files that the question did not name or named with another content."""
         before = self.checkout
         blocks, checkout = self._blocks(more)
-        if challenge is not None:
+        if ticket is not None:
             evidence = codec.evidence_columns(
                 files={
                     path: key
@@ -535,11 +535,11 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
                 blocks=blocks,
             )
             plan = self._taken(
-                self._call("supply", challenge, evidence, started=started),
+                self._call("refine", ticket, evidence, started=started),
                 checkout,
                 blocks,
             )
-            if not plan.unknown_challenge:
+            if not plan.unknown_ticket:
                 return plan
         # The server does not have the question any more: all of it again.
         return self._ask(blocks_of | more, started)

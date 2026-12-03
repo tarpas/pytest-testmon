@@ -1,6 +1,6 @@
 """The messages of protocol 2, as testmon.net and this client exchange them.
 
-Three calls. `plan` asks which tests to run; `supply` hands over what the plan asked for
+Three calls. `plan` asks which tests to run; `refine` hands over what the plan asked for
 and gets a better one; `report` hands over the facts of the run. A message is an XML-RPC
 struct; whatever repeats per file or per test travels as one packed column:
 
@@ -229,7 +229,7 @@ def blocks_from(columns, prefix="") -> dict:
 
 
 #
-# plan and supply: the question, the plan, the evidence
+# plan and refine: the question, the plan, the evidence
 #
 def question_columns(  # pylint: disable=too-many-arguments
     environment,
@@ -288,7 +288,7 @@ def asks_for_evidence(answer) -> bool:
 
 
 def evidence_columns(files=None, blocks=None) -> dict:
-    """What `supply` hands over: files the plan missed, as {path: key}, and all block
+    """What `refine` hands over: files the plan missed, as {path: key}, and all block
     checksums of files, as {path: checksums}."""
     columns = checkout_columns(files) if files else {}
     if blocks:
@@ -296,7 +296,7 @@ def evidence_columns(files=None, blocks=None) -> dict:
     return columns
 
 
-def supplied(question, evidence) -> dict:
+def with_evidence(question, evidence) -> dict:
     """The question that was asked, with the evidence that came after it."""
     hashes = split_hashes(question.get("hashes", b""))
     files = dict(zip(unpack_strings(question.get("paths", b""), len(hashes)), hashes))
@@ -352,7 +352,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     wanted      the files whose blocks the store wants as a fact
     needed      those of them that would shorten this plan
     missing     files a result depends on that the checkout did not name
-    challenge   names the question for `supply`, if evidence can improve the plan
+    ticket   names the question for `refine`, if evidence can improve the plan
     known_tests, known_seconds, stable_tests, stable_seconds: the totals
     settings    the project's values
     """
@@ -366,7 +366,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         self.wanted = set()
         self.needed = set()
         self.missing = set()
-        self.challenge = None
+        self.ticket = None
         self.known_tests = self.stable_tests = 0
         self.known_seconds = self.stable_seconds = 0.0
         self.settings = {}
@@ -374,7 +374,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         self.packages_changed = False
         self.new_store = False
         self.unknown_base = False
-        self.unknown_challenge = False
+        self.unknown_ticket = False
         self.all_files = None  # the files results depend on, where the store tells
         self.known_files = 0  # how many they are
 
@@ -386,8 +386,8 @@ class Plan:  # pylint: disable=too-many-instance-attributes
 def plan_from(columns, checkout) -> Plan:
     plan = Plan()
     plan.unknown_base = bool(columns.get("unknown_base"))
-    plan.unknown_challenge = bool(columns.get("unknown_challenge"))
-    if plan.unknown_base or plan.unknown_challenge:
+    plan.unknown_ticket = bool(columns.get("unknown_ticket"))
+    if plan.unknown_base or plan.unknown_ticket:
         return plan
     paths = sorted(checkout)
     statuses = unpack(columns.get("file_status", b""))
@@ -420,8 +420,8 @@ def plan_from(columns, checkout) -> Plan:
                 plan.tests[name] = (states[position], durations[position])
             position += 1
     plan.missing = set(unpack_strings(columns.get("missing", b"")))
-    if columns.get("challenge"):
-        plan.challenge = raw(columns["challenge"])
+    if columns.get("ticket"):
+        plan.ticket = raw(columns["ticket"])
     for total in ("known_tests", "stable_tests"):
         setattr(plan, total, int(columns.get(total) or 0))
     for total in ("known_seconds", "stable_seconds"):

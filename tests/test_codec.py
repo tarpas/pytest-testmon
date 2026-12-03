@@ -187,7 +187,7 @@ def test_plan():
                 expected,
                 paths=paths,
                 missing=codec.pack_strings(["templates/a.html"]),
-                challenge=b"\x01" * 8,
+                ticket=b"\x01" * 8,
                 known_tests=7,
                 stable_tests=4,
                 known_seconds=9.5,
@@ -221,7 +221,7 @@ def test_plan():
     assert plan.stable is None  # this store does not name them
     assert (plan.wanted, plan.needed) == ({"a.py", "test_b.py"}, {"a.py"})
     assert plan.missing == {"templates/a.html"}
-    assert not plan.complete and plan.challenge == b"\x01" * 8
+    assert not plan.complete and plan.ticket == b"\x01" * 8
     assert (plan.known_tests, plan.stable_tests) == (7, 4)
     assert (plan.known_seconds, plan.stable_seconds) == (9.5, 3.25)
     assert plan.known_files == 3
@@ -235,7 +235,7 @@ def test_plan_is_about_the_checkout_of_the_question():
     with pytest.raises(ValueError):
         codec.plan_from(codec.plan_columns(bytes(1), {}, {}, paths=["a.py"]), files)
     assert codec.plan_from({"unknown_base": True}, files).unknown_base
-    assert codec.plan_from({"unknown_challenge": True}, files).unknown_challenge
+    assert codec.plan_from({"unknown_ticket": True}, files).unknown_ticket
 
 
 def test_names_digest_is_of_the_set_of_tests():
@@ -264,7 +264,7 @@ def test_evidence_is_added_to_the_question():
         )
     )
 
-    merged = over_xmlrpc(codec.supplied(question, evidence))
+    merged = over_xmlrpc(codec.with_evidence(question, evidence))
 
     assert codec.checkout_from(merged, {codec.checkout_digest(base): base}.get) == {
         **files,
