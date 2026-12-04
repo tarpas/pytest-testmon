@@ -156,6 +156,22 @@ def testmon_options(config):
     return result
 
 
+def resolve_api_key(ini_key, inipath, environ):
+    """TMNET_API_KEY from the environment wins over tmnet_api_key in the ini file.
+
+    An empty environment variable (e.g. a CI secret unavailable to a fork) counts
+    as unset."""
+    ini_key = (ini_key or "").strip()
+    env_key = environ.get("TMNET_API_KEY", "").strip()
+    if env_key and ini_key and env_key != ini_key:
+        logger.warning(
+            "TMNET_API_KEY is set in the environment and tmnet_api_key in %s. "
+            "Using the one from the environment.",
+            inipath,
+        )
+    return env_key or ini_key
+
+
 def init_testmon_data(config: Config):
     if get_running_as(config) == "worker":
         # The controller decides what to run and saves the results (TestmonXdistSync);
@@ -179,18 +195,11 @@ def init_testmon_data(config: Config):
         if not url:
             url = "https://api1.testmon.net/"
         if not rpc_proxy:
-            tmnet_api_key = config.getini("tmnet_api_key")
-            if "TMNET_API_KEY" in os.environ:
-                if tmnet_api_key:
-                    logger.warning(
-                        "Duplicate TMNET_API_KEY (environment and ini file). \
-                         Using TMNET_API_KEY from %s",
-                        config.inipath,
-                    )
-                else:
-                    tmnet_api_key = os.getenv("TMNET_API_KEY")
+            tmnet_api_key = resolve_api_key(
+                config.getini("tmnet_api_key"), config.inipath, os.environ
+            )
 
-            if not tmnet_api_key.strip():
+            if not tmnet_api_key:
                 raise ValueError(
                     "TMNET_API_KEY is required when using --tmnet. "
                     "Please set it in pytest.ini, pyproject.toml, or as an environment variable. "
@@ -200,7 +209,7 @@ def init_testmon_data(config: Config):
                 url,
                 allow_none=True,
                 transport=timeout_transport(
-                    url, headers=[("x-api-key", tmnet_api_key.strip())]
+                    url, headers=[("x-api-key", tmnet_api_key)]
                 ),
             )
 

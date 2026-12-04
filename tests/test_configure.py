@@ -2,6 +2,7 @@ import pytest
 
 from testmon.configure import TmConf
 from testmon import configure
+from testmon.pytest_testmon import resolve_api_key
 
 
 class TestConfigure:
@@ -95,3 +96,27 @@ class TestConfigure:
         assert configure._header_collect_select(
             options, coverage=True, cov_plugin=True
         ) == TmConf("testmon: ", True, True)
+
+
+class TestResolveApiKey:
+    @pytest.mark.parametrize(
+        "ini, env, expected",
+        [
+            ("ini_key", {"TMNET_API_KEY": "env_key"}, "env_key"),
+            ("ini_key", {}, "ini_key"),
+            ("", {"TMNET_API_KEY": "env_key"}, "env_key"),
+            ("ini_key", {"TMNET_API_KEY": " "}, "ini_key"),
+            (" ini_key ", {}, "ini_key"),
+            ("", {}, ""),
+        ],
+    )
+    def test_env_wins(self, ini, env, expected):
+        assert resolve_api_key(ini, "pytest.ini", env) == expected
+
+    def test_warns_when_both_differ(self, caplog):
+        resolve_api_key("ini_key", "pytest.ini", {"TMNET_API_KEY": "env_key"})
+        assert "Using the one from the environment" in caplog.text
+
+    def test_silent_when_both_equal(self, caplog):
+        resolve_api_key("same", "pytest.ini", {"TMNET_API_KEY": "same"})
+        assert caplog.text == ""
