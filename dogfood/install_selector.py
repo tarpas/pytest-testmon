@@ -13,7 +13,7 @@ from wheel.wheelfile import WheelFile
 
 
 # Match the longest spelling first, so Python names, CLI names and filenames
-# each get their own separator. Hostnames refer to the real service.
+# each get their own separator. Keep the upstream URLs and survey branding.
 NAMES = {
     "pytest-testmon": "pytest-testmon-stable",
     "no-testmon": "no-testmon-stable",
@@ -28,7 +28,7 @@ NAMES = {
     "testmon": "testmon_stable",
     "tmnet": "tmnet_stable",
 }
-UPSTREAM = r"https://github\.com/tarpas/pytest-testmon\b|testmon\.(?:org|net)\b"
+UPSTREAM = r"Help shape testmon!|https://github\.com/tarpas/pytest-testmon\b|testmon\.(?:org|net)\b"
 SPELLINGS = re.compile(UPSTREAM + "|" + "|".join(map(re.escape, NAMES)))
 
 
@@ -104,7 +104,9 @@ def build_selector(original):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("release", "head"))
+    parser.add_argument(
+        "source", nargs="?", default="release", choices=("release", "head")
+    )
     args = parser.parse_args()
     pip = [sys.executable, "-m", "pip"]
     with tempfile.TemporaryDirectory() as temp:

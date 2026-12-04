@@ -49,7 +49,7 @@ jobs:
       with:
         enable-cache: true
     - run: uv sync --locked
-    - uses: actions/cache@v4
+    - uses: actions/cache@v5
       if: startsWith(matrix.tox-env, 'dogfood-')
       with:
         path: .testmondata-stable-${{ matrix.tox-env }}
