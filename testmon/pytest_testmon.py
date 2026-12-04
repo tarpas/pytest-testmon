@@ -139,6 +139,12 @@ def pytest_addoption(parser):
         type="args",
         default=[],
     )
+    parser.addini(
+        "testmon_ignore_paths",
+        "ignore paths matching these patterns when collecting dependencies",
+        type="args",
+        default=[],
+    )
     parser.addini("tmnet_url", "URL of the testmon.net api server.")
     parser.addini("tmnet_api_key", "testmon api key")
 
@@ -225,6 +231,56 @@ def get_running_as(config):
     return "controller"
 
 
+def _normalize_ignore_path(rootdir, pattern):
+    if not pattern:
+        return None
+    is_dir_pattern = pattern.endswith(("/", "\\"))
+    if (
+        not os.path.isabs(pattern)
+        and not pattern.startswith(("*", "?"))
+        and ("/" in pattern or "\\" in pattern or os.sep in pattern)
+    ):
+        pattern = os.path.normpath(os.path.join(rootdir, pattern))
+    elif not os.path.isabs(pattern) and not pattern.startswith(("*", "?")):
+        candidate = os.path.normpath(os.path.join(rootdir, pattern))
+        if os.path.isdir(candidate):
+            pattern = candidate
+            is_dir_pattern = True
+    if is_dir_pattern:
+        pattern = os.path.join(pattern, "*")
+    return pattern
+
+
+def get_omit_paths(config):
+    rootdir = str(config.rootpath)
+    omit_paths = []
+
+    basetemp = getattr(config.option, "basetemp", None)
+    if basetemp is None:
+        tmp_factory = getattr(config, "_tmp_path_factory", None)
+        basetemp = getattr(tmp_factory, "_basetemp", None) or getattr(
+            tmp_factory, "_given_basetemp", None
+        )
+    if basetemp:
+        invocation_dir = getattr(
+            getattr(config, "invocation_params", None), "dir", None
+        )
+        base = str(invocation_dir) if invocation_dir is not None else os.getcwd()
+        basetemp_abs = os.path.abspath(os.path.join(base, str(basetemp)))
+        rootdir_abs = os.path.abspath(rootdir)
+        basetemp_path = Path(basetemp_abs)
+        rootdir_path = Path(rootdir_abs)
+        if basetemp_path != rootdir_path and basetemp_path.is_relative_to(rootdir_path):
+            omit_paths.append(os.path.join(basetemp_abs, "*"))
+
+    for pattern in config.getini("testmon_ignore_paths"):
+        normalized = _normalize_ignore_path(rootdir, pattern)
+        if normalized:
+            omit_paths.append(normalized)
+
+    return omit_paths
+
+
 def register_plugins(config, should_select, should_collect, cov_plugin):
     if should_select or should_collect:
         config.pluginmanager.register(
@@ -243,6 +299,7 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                     str(config.rootpath),
                     testmon_labels=testmon_options(config),
                     cov_plugin=cov_plugin,
+                    omit_paths=get_omit_paths(config),
                 ),
                 config.testmon_data,
                 running_as=get_running_as(config),

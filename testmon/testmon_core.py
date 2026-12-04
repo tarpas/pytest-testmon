@@ -4,7 +4,6 @@ import os
 import random
 import sys
 import sysconfig
-import textwrap
 import zlib
 from base64 import b64encode
 from functools import lru_cache
@@ -655,7 +654,7 @@ class TestmonCollector:
     coverage_stack: [Coverage] = []
 
     def __init__(
-        self, rootdir, testmon_labels=None, cov_plugin=None
+        self, rootdir, testmon_labels=None, cov_plugin=None, omit_paths=None
     ):  # TODO remove cov_plugin
         try:
             from testmon.testmon_core import (  # pylint: disable=import-outside-toplevel
@@ -669,6 +668,7 @@ class TestmonCollector:
             testmon_labels = {"singleprocess"}
         self.rootdir = rootdir
         self.testmon_labels = testmon_labels
+        self.omit_paths = list(omit_paths) if omit_paths else []
         self.cov: Coverage = None
         self.sub_cov_file = None
         self.cov_plugin: CovPlugin = cov_plugin
@@ -705,7 +705,8 @@ class TestmonCollector:
                 os.path.join(value, "*")
                 for key, value in sysconfig.get_paths().items()
                 if key.endswith("lib")
-            },
+            }
+            | set(self.omit_paths),
         }
         if self.cov_plugin and self.cov_plugin._started:
             cov = self.cov_plugin.cov_controller.cov
@@ -731,7 +732,7 @@ class TestmonCollector:
                     "branch coverage is on. Please disable branch coverage."
                 )
         if subprocess:
-            self.setup_subprocess(params["include"])
+            self.setup_subprocess(params["include"], params["omit"])
         self.cov = Coverage(data_file=self.sub_cov_file, config_file=False, **params)
         self.cov._warn_no_data = False
         force_context_capable_core(self.cov)
@@ -839,7 +840,7 @@ class TestmonCollector:
         if TestmonCollector.coverage_stack:
             TestmonCollector.coverage_stack[-1].start()
 
-    def setup_subprocess(self, includes):
+    def setup_subprocess(self, includes, omits=()):
         # This can be redone to use functionality from pytest-cov
         if not os.path.exists(".tmontmp"):
             os.makedirs(".tmontmp")
@@ -847,18 +848,15 @@ class TestmonCollector:
             ".tmontmp/.testmoncoverage" + str(random.randint(0, 1000000))
         )
         with open(self.sub_cov_file + "_rc", "w", encoding="utf-8") as subprocess_rc:
-            rc_content = textwrap.dedent(
-                """\
-                    [run]
-                    data_file = {}
-                    include = {}
-                    parallel=True
-                    """
-            ).format(
-                self.sub_cov_file,
-                "\n ".join(includes),
-            )
-            subprocess_rc.write(rc_content)
+            rc_lines = [
+                "[run]",
+                f"data_file = {self.sub_cov_file}",
+                "include = {}".format("\n ".join(includes)),
+            ]
+            if omits:
+                rc_lines.append("omit = {}".format("\n ".join(sorted(omits))))
+            rc_lines.append("parallel=True")
+            subprocess_rc.write("\n".join(rc_lines) + "\n")
         os.environ["COVERAGE_PROCESS_START"] = self.sub_cov_file + "_rc"
         os.environ["COVERAGE_CORE"] = COVERAGE_CORE
 

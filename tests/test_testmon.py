@@ -3153,3 +3153,235 @@ class TestStats:
             assert td.db.fetch_attribute(attribute="time_all") > 0
             testdir.runpytest_subprocess("--testmon")
             assert td.db.fetch_attribute(attribute="time_saved") > 0
+
+
+class TestIgnoreGeneratedPaths:
+    def test_basetemp_inside_rootdir_is_ignored(self, testdir):
+        testdir.makeini("[pytest]\n")
+        testdir.makepyfile(
+            real_dep="def factor():\n    return 1\n",
+            test_generated="""
+                import importlib.util
+                import uuid
+                import real_dep
+
+                def test_runs_generated_module(tmp_path):
+                    path = tmp_path / "generated.py"
+                    path.write_text(
+                        f"REVISION = {uuid.uuid4().hex!r}\\n\\ndef value():\\n    return 1\\n",
+                        encoding="utf-8",
+                    )
+                    spec = importlib.util.spec_from_file_location("generated", path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    assert module.value() == real_dep.factor()
+            """,
+            test_other="""
+                def test_other(tmp_path):
+                    assert tmp_path.exists()
+            """,
+        )
+
+        result = testdir.runpytest_subprocess("--testmon", "--basetemp=pt")
+        result.assert_outcomes(passed=2)
+
+        with CoreTestmonData("") as td:
+            filenames = {
+                row[0] for row in td.db.con.execute("SELECT filename FROM file_fp")
+            }
+            assert "real_dep.py" in filenames
+            assert not any(name.startswith("pt/") for name in filenames), filenames
+
+        result = testdir.runpytest_subprocess("--testmon", "--basetemp=pt")
+        assert result.ret == 0
+        result.assert_outcomes()
+
+        testdir.makepyfile(
+            test_other="""
+                def test_other(tmp_path):
+                    assert tmp_path.is_dir()
+            """
+        )
+        result = testdir.runpytest_subprocess("--testmon", "--basetemp=pt")
+        assert result.ret == 0
+        result.assert_outcomes(passed=1)
+
+        result = testdir.runpytest_subprocess("--testmon", "--basetemp=pt")
+        assert result.ret == 0
+        result.assert_outcomes()
+
+        testdir.makepyfile(real_dep="def factor():\n    return 2\n")
+        result = testdir.runpytest_subprocess("--testmon", "--basetemp=pt")
+        result.assert_outcomes(failed=1)
+
+    def test_ignore_paths_ini(self, testdir):
+        testdir.makeini(
+            """
+            [pytest]
+            testmon_ignore_paths =
+                generated/*
+                *_gen.py
+            """
+        )
+        testdir.makepyfile(
+            real_dep="def factor():\n    return 1\n",
+            test_a="""
+                import importlib.util
+                import pathlib
+                import uuid
+                import real_dep
+
+                def _exec_file(path, code):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(code, encoding="utf-8")
+                    spec = importlib.util.spec_from_file_location(path.stem, path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module.value()
+
+                def test_generated_files():
+                    code = f"REVISION = {uuid.uuid4().hex!r}\\ndef value():\\n    return 1\\n"
+                    assert _exec_file(pathlib.Path("generated/sub/mod.py"), code) == 1
+                    assert _exec_file(pathlib.Path("extra/a_gen.py"), code) == real_dep.factor()
+            """,
+        )
+
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1)
+
+        with CoreTestmonData("") as td:
+            filenames = {
+                row[0] for row in td.db.con.execute("SELECT filename FROM file_fp")
+            }
+            assert "real_dep.py" in filenames
+            assert "generated/sub/mod.py" not in filenames
+            assert "extra/a_gen.py" not in filenames
+
+        (testdir.tmpdir / "generated" / "sub" / "mod.py").write(
+            "def value():\n    return 999\n"
+        )
+        (testdir.tmpdir / "extra" / "a_gen.py").write("def value():\n    return 999\n")
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes()
+
+        testdir.makepyfile(real_dep="def factor():\n    return 2\n")
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1)
+
+    def test_ignore_paths_added_to_existing_db(self, testdir):
+        testdir.makeini("[pytest]\n")
+        testdir.makepyfile(
+            test_a="""
+                import importlib.util
+                import pathlib
+
+                def test_generated():
+                    path = pathlib.Path("generated/mod.py")
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_text("def value():\\n    return 1\\n", encoding="utf-8")
+                    spec = importlib.util.spec_from_file_location("mod", path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    assert module.value() == 1
+            """
+        )
+
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1)
+        with CoreTestmonData("") as td:
+            filenames = {
+                row[0] for row in td.db.con.execute("SELECT filename FROM file_fp")
+            }
+            assert "generated/mod.py" in filenames
+
+        testdir.makeini(
+            """
+            [pytest]
+            testmon_ignore_paths = generated/
+            """
+        )
+        (testdir.tmpdir / "generated" / "mod.py").write(
+            "REVISION = 'v2'\ndef value():\n    return 1\n"
+        )
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1)
+        with CoreTestmonData("") as td:
+            filenames = {
+                row[0] for row in td.db.con.execute("SELECT filename FROM file_fp")
+            }
+            assert "generated/mod.py" not in filenames
+
+        (testdir.tmpdir / "generated" / "mod.py").write(
+            "REVISION = 'v3'\ndef value():\n    return 1\n"
+        )
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes()
+
+    @pytest.mark.skipif(
+        "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
+        reason="requires pytest-cov in TOX",
+    )
+    def test_basetemp_ignored_with_pytest_cov(self, testdir):
+        testdir.makepyfile(
+            test_a="""
+                import importlib.util
+
+                def test_generated(tmp_path):
+                    path = tmp_path / "generated.py"
+                    path.write_text("def value():\\n    return 1\\n", encoding="utf-8")
+                    spec = importlib.util.spec_from_file_location("generated", path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    assert module.value() == 1
+            """
+        )
+
+        result = testdir.runpytest_subprocess("--cov=.", "--testmon", "--basetemp=pt")
+        assert result.ret == 0
+        result.assert_outcomes(passed=1)
+        with CoreTestmonData("") as td:
+            filenames = {
+                row[0] for row in td.db.con.execute("SELECT filename FROM file_fp")
+            }
+            assert not any(name.startswith("pt/") for name in filenames), filenames
+
+    def test_get_omit_paths_boundaries(self, tmp_path):
+        from types import SimpleNamespace
+        from testmon.pytest_testmon import get_omit_paths
+
+        root = tmp_path / "repo"
+        root.mkdir()
+        (root / "existing_dir").mkdir()
+
+        def make_config(basetemp=None, ignore_paths=()):
+            return SimpleNamespace(
+                rootpath=root,
+                option=SimpleNamespace(basetemp=basetemp),
+                invocation_params=SimpleNamespace(dir=root),
+                getini=lambda name: (
+                    list(ignore_paths) if name == "testmon_ignore_paths" else []
+                ),
+            )
+
+        assert get_omit_paths(make_config(basetemp="pt")) == [
+            os.path.join(str(root), "pt", "*")
+        ]
+        assert get_omit_paths(make_config(basetemp=".")) == []
+        assert get_omit_paths(make_config(basetemp="../repo_pt")) == []
+        assert get_omit_paths(
+            make_config(
+                ignore_paths=[
+                    "tmp/*",
+                    "build_gen/",
+                    "existing_dir",
+                    "generated.py",
+                    "*/cache/*",
+                ]
+            )
+        ) == [
+            os.path.join(str(root), "tmp", "*"),
+            os.path.join(str(root), "build_gen", "*"),
+            os.path.join(str(root), "existing_dir", "*"),
+            "generated.py",
+            "*/cache/*",
+        ]
