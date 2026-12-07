@@ -717,6 +717,47 @@ def test_add():    assert add(1, 2) == 3
         testmon_data.determine_stable()
         assert not bool(testmon_data.system_packages_change)
 
+    def test_partial_run_keeps_affected_tests_of_other_files(self, local_remote):
+        source = local_remote.mkpydir("source")
+        a = write_source_code_to_a_file(source / "a.py", "def value():\n    return 1\n")
+        write_source_code_to_a_file(source / "b.py", "def other():\n    return 1\n")
+        write_source_code_to_a_file(
+            local_remote.mkpydir("tx") / "test_x.py",
+            """
+            from source import a
+            def test_x():
+                assert a.value()
+            """,
+        )
+        write_source_code_to_a_file(
+            local_remote.mkpydir("ty") / "test_y.py",
+            """
+            from source import a, b
+            def test_uses_a():
+                assert a.value()
+            def test_uses_b():
+                assert b.other()
+            """,
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.stdout.fnmatch_lines(["*3 passed*"])
+
+        write_source_code_to_a_file(a, "def value():\n    return 2\n")
+        a.setmtime(1424880935)
+        # test_uses_a is affected too, but only tx is run: its file is not collected.
+        result = local_remote.runpytest_inprocess("--testmon", "tx")
+        result.stdout.fnmatch_lines(["*1 passed*"])
+
+        # Forgetting test_uses_a there would leave ty/test_y.py with its stable test alone,
+        # so the file would be skipped at collection and test_uses_a would never run again.
+        result = local_remote.runpytest_inprocess("--testmon", "-v")
+        result.stdout.re_match_lines(
+            [".*(test_y.py::test_uses_a PASSED|PASSED ty/test_y.py::test_uses_a).*"]
+        )
+        result.stdout.fnmatch_lines(["*1 passed*"])
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=0, failed=0)
+
     def test_packages_hit(self, testdir):
         testdir.makepyfile(
             test_a="""
@@ -2863,9 +2904,7 @@ class TestPlusCov:
         with CoreTestmonData("") as td:
             result.stdout.fnmatch_lines(["*test_a.py       4      0   100%*"])
             checksums = blob_to_checksums(
-                td.db.con.execute("select method_checksums from file_fp").fetchone()[
-                    "method_checksums"
-                ]
+                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
             assert create_fingerprint_source("print(1928)", {1})[0] in checksums
 
@@ -2899,9 +2938,7 @@ class TestPlusCov:
         result.stdout.fnmatch_lines(["TOTAL           1      0   100%"])
         with CoreTestmonData("") as td:
             checksums = blob_to_checksums(
-                td.db.con.execute("select method_checksums from file_fp").fetchone()[
-                    "method_checksums"
-                ]
+                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
             assert create_fingerprint_source("print(1928)", {1})[0] in checksums
 
@@ -2932,9 +2969,7 @@ class TestPlusCov:
 
         with CoreTestmonData("") as td:
             checksums = blob_to_checksums(
-                td.db.con.execute("select method_checksums from file_fp").fetchone()[
-                    "method_checksums"
-                ]
+                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
             assert create_fingerprint_source("print(1928)", {1})[0] in checksums
 
@@ -3030,7 +3065,7 @@ class TestForcedFlag(object):
             assert (
                 2
                 == testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced IS NOT NULL"
+                    "SELECT count(*) FROM test WHERE forced IS NOT NULL"
                 ).fetchone()[0]
             )
 
@@ -3058,19 +3093,19 @@ class TestForcedFlag(object):
         with CoreTestmonData("") as testmon_data:
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced IS NULL"
+                    "SELECT count(*) FROM test WHERE forced IS NULL"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced == 0"
+                    "SELECT count(*) FROM test WHERE forced == 0"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test_execution WHERE forced == 1"
+                    "SELECT count(*) FROM test WHERE forced == 1"
                 ).fetchone()[0]
                 == 0
             )

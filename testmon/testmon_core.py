@@ -1,15 +1,19 @@
+import gzip
 import hashlib
 import os
 import random
 import sys
 import sysconfig
 import textwrap
+import zlib
+from base64 import b64encode
 from functools import lru_cache
 from collections import defaultdict
-from xmlrpc.client import Fault, ProtocolError, ServerProxy
-from socket import gaierror
-
-from typing import TypeVar
+import http.client
+import xmlrpc.client
+from urllib.parse import unquote, urlsplit
+from xml.parsers.expat import ExpatError
+from xmlrpc.client import ServerProxy
 
 try:
     from pytest_cov.plugin import CovPlugin
@@ -26,10 +30,10 @@ from testmon.common import (
     get_system_packages,
     drop_patch_version,
     git_current_head,
+    git_heads,
 )
 
 from testmon.process_code import (
-    match_fingerprint,
     create_fingerprint,
     methods_to_checksums,
     get_source_sha,
@@ -37,8 +41,7 @@ from testmon.process_code import (
 )
 
 from testmon.common import DepsNOutcomes, TestExecutions
-
-T = TypeVar("T")
+from testmon.transports import Transport, Transports
 
 TEST_BATCH_SIZE = 250
 
@@ -56,6 +59,24 @@ def home_file(test_execution_name):
     return test_execution_name.split("::", 1)[0]
 
 
+def not_run_yet(test_names):
+    """Records for tests without a result: their fingerprint matches no file, so they run."""
+    return {
+        test_name: {
+            "deps": (
+                {
+                    "filename": home_file(test_name),
+                    "method_checksums": methods_to_checksums(["0match"]),
+                    "mtime": None,
+                    "fsha": None,
+                },
+            )
+        }
+        for test_name in test_names
+        if is_python_file(home_file(test_name))
+    }
+
+
 def is_python_file(file_path):
     return file_path[-3:] == ".py"
 
@@ -70,8 +91,6 @@ class SourceTree:
       (if the file was once read, let's use the on memory
       copy for further operations. Also caches the mtime.)
     - store rootdir and convert between relative and absolute paths
-    - implement the check if the file is changed based on mtime, fsha.
-    - implement the ckeck if the node is stable based on fingerprint
     - mockability (unit tests without filesystem, check if the file is changed
       based on mtime, fsha)
     """
@@ -102,45 +121,6 @@ class SourceTree:
         return self.cache[filename]
 
 
-def check_mtime(file_system: SourceTree, record):
-    absfilename = os.path.join(file_system.rootdir, record["filename"])
-
-    cache_module = file_system.cache.get(record["filename"], None)
-    try:
-        fs_mtime = cache_module.mtime if cache_module else os.path.getmtime(absfilename)
-    except OSError:
-        return False
-    return record["mtime"] == fs_mtime
-
-
-def check_fsha(file_system, record):
-    cache_module = file_system.get_file(record["filename"])
-    fs_fsha = cache_module.fs_fsha if cache_module else None
-
-    return record["fsha"] == fs_fsha
-
-
-def check_fingerprint(
-    disk, record: db.ChangedFileData
-):  # filename name method_fshas id failed
-    file = record[0]
-    fingerprint = record[2]
-
-    module = disk.get_file(file)
-    return module and match_fingerprint(module, fingerprint)
-
-
-def split_filter(disk, function, records: [T]) -> ([T], [T]):
-    first = []
-    second = []
-    for record in records:
-        if function(disk, record):
-            first.append(record)
-        else:
-            second.append(record)
-    return first, second
-
-
 @lru_cache(maxsize=1000)
 def should_include(cov, filename):
     return cov._should_trace(str(filename), None).trace
@@ -152,6 +132,134 @@ def collect_mhashes(source_tree, new_changed_file_data):
         module = source_tree.get_file(filename)
         files_mhashes[filename] = module.method_checksums if module else None
     return files_mhashes
+
+
+# Whatever a call to testmon.net can fail with: no connection, a reset, a timeout, TLS, a proxy
+# that refuses (all OSError), an HTTP error such as 502 or a server-side exception
+# (xmlrpc.client.Error), a broken or non-XML response, a broken gzip response (zlib.error,
+# EOFError; a bad header is an OSError).
+REMOTE_ERRORS = (
+    OSError,
+    xmlrpc.client.Error,
+    http.client.HTTPException,
+    ExpatError,
+    zlib.error,
+    EOFError,
+)
+REMOTE_TIMEOUT = 60  # seconds, for the connect and for each read
+GZIP_THRESHOLD = 1024  # bytes; a larger request is sent compressed
+
+
+def environment_proxy(url):
+    """The HTTP proxy the environment sets for `url`: ("host:port", its headers), or None.
+
+    The variables are those of urllib: https_proxy or http_proxy by the scheme of `url`, and
+    no_proxy for the hosts to reach directly, in lower or upper case. The proxy settings of
+    macOS and Windows are not read, so a run that reaches testmon.net directly keeps doing so.
+    """
+    # imported here: only a run with --tmnet needs it
+    from urllib import request  # pylint: disable=import-outside-toplevel
+
+    server = urlsplit(url)
+    proxies = request.getproxies_environment()
+    proxy = proxies.get(server.scheme)
+    if not proxy or request.proxy_bypass_environment(server.hostname, proxies):
+        return None
+    proxy = urlsplit(proxy if "://" in proxy else f"//{proxy}")
+    headers = {}
+    if proxy.username:
+        credentials = unquote(f"{proxy.username}:{proxy.password or ''}").encode()
+        headers["Proxy-Authorization"] = f"Basic {b64encode(credentials).decode()}"
+    return f"{proxy.hostname}:{proxy.port or 80}", headers
+
+
+def timeout_transport(url, headers=()):
+    """An xmlrpc transport for `url` that gives up after REMOTE_TIMEOUT instead of hanging.
+
+    ServerProxy ignores its own `headers` when given a transport, so they come here. Behind
+    a proxy (see environment_proxy) the connection is a tunnel (CONNECT) for http too.
+    """
+    base = (
+        xmlrpc.client.SafeTransport
+        if url.startswith("https")
+        else xmlrpc.client.Transport
+    )
+    proxy = environment_proxy(url)
+
+    class TimeoutTransport(base):
+        gzip_requests = False  # set once the server announced that it reads them
+
+        def make_connection(self, host):
+            if proxy:
+                address, proxy_headers = proxy
+                server, server_headers, _ = self.get_host_info(host)
+                connection = super().make_connection(address)
+                self._extra_headers = server_headers  # super() took them from `address`
+                if not connection.sock:  # a new connection, not the one kept alive
+                    connection.set_tunnel(server, headers=proxy_headers)
+            else:
+                connection = super().make_connection(host)
+            connection.timeout = REMOTE_TIMEOUT
+            return connection
+
+        def send_content(self, connection, request_body):
+            if self.gzip_requests and len(request_body) > GZIP_THRESHOLD:
+                connection.putheader("Content-Encoding", "gzip")
+                request_body = gzip.compress(request_body, compresslevel=6)
+            super().send_content(connection, request_body)
+
+    return TimeoutTransport(headers=headers)
+
+
+class RemoteDB:
+    """testmon.net (an xmlrpc proxy) behind the interface of db.DB.
+
+    Until the tests to run are determined, a failed call raises and TestmonData falls back to
+    the local .testmondata. After that (`lenient`) the pytest run must go on: the first failure
+    is logged, nothing more is sent, and every call returns "no data".
+    """
+
+    NO_DATA = {
+        "all_test_executions": dict,
+        "fetch_saving_stats": lambda: (0,) * 8,
+    }
+
+    def __init__(self, proxy):
+        self._proxy = proxy
+        self.lenient = False
+        self.failed = False
+
+    def __getattr__(self, name):
+        def call(*args):
+            if not self.failed:
+                try:
+                    return getattr(self._proxy, name)(*args)
+                except REMOTE_ERRORS as exc:
+                    if not self.lenient:
+                        raise
+                    self.failed = True
+                    logger.error(
+                        "%r error when communicating with testmon.net. The run continues,"
+                        " its results are not saved.",
+                        exc,
+                    )
+            return self.NO_DATA.get(name, lambda: None)()
+
+        return call
+
+    def use(self, capabilities):
+        """Switch on what the server announced in the result of initiate_execution."""
+        if capabilities.get("gzip_requests") and isinstance(self._proxy, ServerProxy):
+            self._proxy("transport").gzip_requests = True
+
+    def close(self):
+        try:
+            if isinstance(self._proxy, ServerProxy):
+                self._proxy("close")()  # attribute access would be a remote call
+            else:
+                self._proxy.close()
+        except REMOTE_ERRORS:
+            pass
 
 
 class TestmonData:  # pylint: disable=too-many-instance-attributes
@@ -167,7 +275,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         self.source_tree = SourceTree(rootdir=self.rootdir)
 
         if database:
-            self.db = database  # pylint: disable=invalid-name
+            self.db = RemoteDB(database)  # pylint: disable=invalid-name
         else:
             self.db = db.DB(
                 os.path.join(self.rootdir, get_data_file_path()), readonly=readonly
@@ -184,18 +292,23 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         self.stable_test_names = None
         self.stable_files = None
         self.failing_tests = None
+        self.failed_test_names = None
+        self.transports = None
 
     @classmethod
-    def for_local_run(
+    def for_local_run(  # pylint: disable=too-many-arguments
         cls,
         rootdir,
         database=None,
         environment=None,
         system_packages=None,
         python_version=None,
+        mirror=False,
     ):
         instance = cls(rootdir, database=database, readonly=False)
-        instance._init_for_local_run(environment, system_packages, python_version)
+        instance._init_for_local_run(
+            environment, system_packages, python_version, mirror
+        )
         return instance
 
     def _init_for_local_run(
@@ -203,6 +316,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         environment=None,
         system_packages=None,
         python_version=None,
+        mirror=False,
     ):
         """Internal method to initialize for local run."""
         self.environment = environment if environment else "default"
@@ -214,31 +328,65 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         if not python_version:
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
+        self._initiate_args = (self.environment, system_packages, python_version)
+        # Only testmon.net uses the commits, so only then `git` is asked for them.
+        heads = git_heads(self.rootdir) if isinstance(self.db, RemoteDB) else []
         # Initiate execution (controller or single process)
         try:
             result = self.db.initiate_execution(
-                self.environment,
-                system_packages,
-                python_version,
+                *self._initiate_args,
                 {
                     "tm_client_version": TM_CLIENT_VERSION,
-                    "git_head_sha": git_current_head(),
+                    "git_head_sha": heads[0] if heads else git_current_head(),
+                    # A server that does not know a key ignores it.
+                    "git_heads": heads,
                     "ci": os.environ.get("CI"),
                 },
             )
-        except (ConnectionRefusedError, Fault, ProtocolError, gaierror) as exc:
-            logger.error(
-                (
-                    "%s error when communication with testmon.net. (falling back to"
-                    " .testmondata locally)"
-                ),
-                exc,
-            )
-            self.db = db.DB(os.path.join(self.rootdir, get_data_file_path()))  # pylint: disable=invalid-name
-            result = self.db.initiate_execution(
-                self.environment, system_packages, python_version, {}
-            )
+            self._set_execution(result)
+            if isinstance(self.db, RemoteDB):
+                self.db.use(result)
+        except REMOTE_ERRORS as exc:
+            if not isinstance(self.db, RemoteDB):
+                raise
+            self._fall_back_to_local(exc)
+        else:
+            try:
+                self.transports = self._open_transports(mirror)
+            except Exception:
+                self._close_storage()  # testmon.net is open, and nobody else closes it
+                raise
 
+    def _open_transports(self, mirror) -> Transports:
+        """Write to the storage in use; with `mirror`, testmon.net also to .testmondata."""
+        transports = [Transport(self.db, self.exec_id)]
+        if mirror and isinstance(self.db, RemoteDB):
+            local = db.DB(os.path.join(self.rootdir, get_data_file_path()))
+            local_exec = local.initiate_execution(*self._initiate_args, {})
+            transports.append(Transport(local, local_exec["exec_id"]))
+        return Transports(transports)
+
+    def _close_storage(self):
+        """Close what the run writes to; before the transports exist, only the database."""
+        transports, self.transports = self.transports, None
+        database, self.db = self.db, None
+        if transports is not None:
+            transports.close()
+        elif database is not None:
+            database.close()
+
+    def _fall_back_to_local(self, exc):
+        logger.error(
+            "%r error when communicating with testmon.net. (falling back to"
+            " .testmondata locally)",
+            exc,
+        )
+        self._close_storage()
+        self.db = db.DB(os.path.join(self.rootdir, get_data_file_path()))
+        self._set_execution(self.db.initiate_execution(*self._initiate_args, {}))
+        self.transports = self._open_transports(mirror=False)
+
+    def _set_execution(self, result):
         self.exec_id = result["exec_id"]
         self.system_packages_change = result["packages_changed"]
         self.files_of_interest = result["filenames"]
@@ -287,13 +435,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
         Idempotent. Tests that inspect the data after a run reopen it (see tests/lib4tests.py).
         """
-        database, self.db = self.db, None
-        if database is None:
-            return
-        if isinstance(database, ServerProxy):
-            database("close")()  # attribute access would be a remote call
-        else:
-            database.close()
+        self._close_storage()
 
     def __enter__(self):
         return self
@@ -332,42 +474,79 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
     def sync_db_fs_tests(self, retain):
         collected = retain.union(set(self.stable_test_names))
-        add = list(collected - set(self.all_tests))
-        test_execution_file_fps = {
-            test_name: {
-                "deps": (
-                    {
-                        "filename": home_file(test_name),
-                        "method_checksums": methods_to_checksums(["0match"]),
-                        "mtime": None,
-                        "fsha": None,
-                    },
-                )
-            }
-            for test_name in add
-            if is_python_file(home_file(test_name))
-        }
+        known = set(self.all_tests)
+        test_execution_file_fps = not_run_yet(collected - known)
         if test_execution_file_fps:
             self.save_test_execution_file_fps(test_execution_file_fps)
+        self.transports.insert_tests_unknown_to_mirrors(collected | known, not_run_yet)
 
-        to_delete = list(set(self.all_tests) - collected)
-        self.db.delete_test_executions(to_delete, self.exec_id)
+        self.transports.delete_test_executions(self._tests_to_forget(retain, collected))
+
+    def _tests_to_forget(self, retain, collected):
+        """The known tests that are neither collected nor stable: they are gone.
+
+        Except in a file this run may not have collected at all (pytest was started for
+        another path) which still has stable tests. Forgetting only the affected tests of
+        such a file would leave it with stable tests alone: it would be skipped at collection
+        from then on, and the forgotten tests would never run with the change that affected
+        them.
+        """
+        collected_files = {home_file(test_name) for test_name in retain}
+        files_with_stable_tests = {
+            home_file(test_name) for test_name in self.stable_test_names
+        }
+        to_forget = []
+        for test_name in set(self.all_tests) - collected:
+            file = home_file(test_name)
+            if (
+                file in collected_files
+                or file not in files_with_stable_tests
+                or not os.path.exists(os.path.join(self.rootdir, file))
+            ):
+                to_forget.append(test_name)
+        return to_forget
 
     def determine_stable(self):
+        """Decide which tests are affected; with testmon.net, any failure means .testmondata."""
+        if not isinstance(self.db, RemoteDB):
+            self._determine_stable()
+            return
+        try:
+            self._determine_stable()
+        except REMOTE_ERRORS as exc:
+            self._fall_back_to_local(exc)
+            self._determine_stable()
+        else:
+            self.db.lenient = True
+
+    def _determine_stable(self):
         files_fshas = {}
         for filename in self.files_of_interest:
             module = self.source_tree.get_file(filename)
             if module:
                 files_fshas[filename] = module.fs_fsha
 
-        # Compare the fshas from disk to the fshas in the database and get files
-        # where the fsha is not in database.
-        new_changed_file_data = self.db.fetch_unknown_files(files_fshas, self.exec_id)
+        files_mhashes = {}
+        while True:
+            # Compare the fshas from disk to the fshas in the database and get files
+            # where the fsha is not in database.
+            unknown = self.db.fetch_unknown_files(files_fshas, self.exec_id)
 
-        # Get the mhashes for the files from above
-        files_mhashes = collect_mhashes(self.source_tree, new_changed_file_data)
+            # Get the mhashes for the files from above
+            files_mhashes.update(
+                collect_mhashes(
+                    self.source_tree, [f for f in unknown if f not in files_mhashes]
+                )
+            )
+            # Reading a file for its mhashes shows if it changed since git was asked for
+            # its fsha. The storage keeps its verdict under the fsha, so it must get the
+            # fsha of what was read; it may then see other files as unknown.
+            if not self._take_fshas_of_what_was_read(files_fshas, unknown):
+                break
 
-        tests = self.db.determine_tests(self.exec_id, files_mhashes)
+        tests = self.db.determine_tests(
+            self.exec_id, {filename: files_mhashes[filename] for filename in unknown}
+        )
         affected_tests, self.failing_tests = tests["affected"], tests["failing"]
 
         self.all_files = set(self.db.filenames(self.exec_id))
@@ -378,8 +557,28 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
             self.unstable_test_names.add(fingerprint_miss)
             self.unstable_files.add(fingerprint_miss.split("::", 1)[0])
 
-        self.stable_test_names = set(self.all_tests) - self.unstable_test_names
+        # Everything the selection needs is read here, while a failure of testmon.net still
+        # means falling back; a later, lenient read would return "no tests failed".
+        all_tests = self.all_tests
+        self.failed_test_names = {
+            test_name for test_name, result in all_tests.items() if result["failed"]
+        }
+        self.stable_test_names = set(all_tests) - self.unstable_test_names
         self.stable_files = set(self.all_files) - self.unstable_files
+
+    def _take_fshas_of_what_was_read(self, files_fshas, filenames):
+        """Update files_fshas for the files that changed since git was asked; True if any."""
+        changed = False
+        for filename in filenames:
+            module = self.source_tree.get_file(filename)
+            fsha = module.fs_fsha if module else None
+            if files_fshas.get(filename) != fsha:
+                changed = True
+                if fsha is None:
+                    del files_fshas[filename]
+                else:
+                    files_fshas[filename] = fsha
+        return changed
 
     @property
     def avg_durations(self) -> dict:
@@ -412,24 +611,13 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         return durations
 
     def save_test_execution_file_fps(self, test_executions_fingerprints):
-        self.db.insert_test_file_fps(test_executions_fingerprints, self.exec_id)
+        self.transports.insert_test_file_fps(test_executions_fingerprints)
+
+    def finish_execution(self, duration, select):
+        self.transports.finish_execution(duration, select)
 
     def fetch_saving_stats(self, select):
         return self.db.fetch_saving_stats(self.exec_id, select)
-
-
-def get_new_mtimes(filesystem, hits):
-    """hits: [(filename, _, _, fingerprint_id)]"""
-    try:
-        for hit in hits:
-            module = filesystem.get_file(hit[0])
-            if module:
-                yield module.mtime, module.fs_fsha, hit[3]
-    except KeyError:
-        for hit in hits:
-            module = filesystem.get_file(hit["filename"])
-            if module:
-                yield module.mtime, module.fs_fsha, hit["fingerprint_id"]
 
 
 def get_test_execution_class_name(node_id):
