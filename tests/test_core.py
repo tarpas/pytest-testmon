@@ -22,7 +22,7 @@ from testmon.testmon_core import (
     TestmonCollector as CoreTestmon,
     collect_mhashes,
 )
-from testmon import testmon_core
+from testmon import stores, testmon_core
 from testmon.process_code import blob_to_checksums
 
 pytest_plugins = ("pytester",)
@@ -568,7 +568,7 @@ class TestSourceTree:
             return collect_mhashes(source_tree, filenames)
 
         with monkeypatch.context() as patch:
-            patch.setattr(testmon_core, "collect_mhashes", edited_after_git_was_asked)
+            patch.setattr(stores, "collect_mhashes", edited_after_git_was_asked)
             with CoreTestmonData.for_local_run(testdir.tmpdir.strpath) as td:
                 td.determine_stable()
                 # Judged with what was read. That must not be kept as the verdict on

@@ -277,8 +277,15 @@ def read_source_sha(filename: str):
     return source, fsha
 
 
+class GitIndex(dict):
+    """{path: blob sha} of the files git tracks and sees unmodified. `modified` has the
+    tracked paths it sees modified or deleted: their sha is not known without reading."""
+
+    modified = frozenset()
+
+
 def noncached_get_files_shas(directory):
-    all_shas = {}
+    all_shas = GitIndex()
     try:
         # Run inside `directory` so the printed paths are relative to it (they
         # are the keys testmon looks up); a pathspec argument would print paths
@@ -304,6 +311,7 @@ def noncached_get_files_shas(directory):
             all_shas[filename] = hsh
     for modified_file in modified_files:
         del all_shas[modified_file]
+    all_shas.modified = frozenset(modified_files)
     return all_shas
 
 

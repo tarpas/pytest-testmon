@@ -5,14 +5,11 @@ import random
 import sys
 import sysconfig
 import textwrap
-import zlib
 from base64 import b64encode
 from functools import lru_cache
 from collections import defaultdict
-import http.client
 import xmlrpc.client
 from urllib.parse import unquote, urlsplit
-from xml.parsers.expat import ExpatError
 from xmlrpc.client import ServerProxy
 
 try:
@@ -35,13 +32,23 @@ from testmon.common import (
 
 from testmon.process_code import (
     create_fingerprint,
-    methods_to_checksums,
     get_source_sha,
     Module,
 )
 
 from testmon.common import DepsNOutcomes, TestExecutions
-from testmon.transports import Transport, Transports
+from testmon.codec import FAILED, RUN_ALL, SKIP
+from testmon.stores import (  # pylint: disable=unused-import
+    REMOTE_ERRORS,
+    CallsStore,
+    NotSupported,
+    Question,
+    RemoteStore,
+    collect_mhashes,  # noqa: F401 (these three: imported from here by tests and tools)
+    home_file,
+    is_python_file,  # noqa: F401
+    not_run_yet,  # noqa: F401
+)
 
 TEST_BATCH_SIZE = 250
 
@@ -53,32 +60,6 @@ logger = get_logger(__name__)
 
 def get_data_file_path():
     return os.environ.get("TESTMON_DATAFILE", DB_FILENAME)
-
-
-def home_file(test_execution_name):
-    return test_execution_name.split("::", 1)[0]
-
-
-def not_run_yet(test_names):
-    """Records for tests without a result: their fingerprint matches no file, so they run."""
-    return {
-        test_name: {
-            "deps": (
-                {
-                    "filename": home_file(test_name),
-                    "method_checksums": methods_to_checksums(["0match"]),
-                    "mtime": None,
-                    "fsha": None,
-                },
-            )
-        }
-        for test_name in test_names
-        if is_python_file(home_file(test_name))
-    }
-
-
-def is_python_file(file_path):
-    return file_path[-3:] == ".py"
 
 
 class TestmonException(Exception):
@@ -126,26 +107,6 @@ def should_include(cov, filename):
     return cov._should_trace(str(filename), None).trace
 
 
-def collect_mhashes(source_tree, new_changed_file_data):
-    files_mhashes = {}
-    for filename in new_changed_file_data:
-        module = source_tree.get_file(filename)
-        files_mhashes[filename] = module.method_checksums if module else None
-    return files_mhashes
-
-
-# Whatever a call to testmon.net can fail with: no connection, a reset, a timeout, TLS, a proxy
-# that refuses (all OSError), an HTTP error such as 502 or a server-side exception
-# (xmlrpc.client.Error), a broken or non-XML response, a broken gzip response (zlib.error,
-# EOFError; a bad header is an OSError).
-REMOTE_ERRORS = (
-    OSError,
-    xmlrpc.client.Error,
-    http.client.HTTPException,
-    ExpatError,
-    zlib.error,
-    EOFError,
-)
 REMOTE_TIMEOUT = 60  # seconds, for the connect and for each read
 GZIP_THRESHOLD = 1024  # bytes; a larger request is sent compressed
 
@@ -173,11 +134,13 @@ def environment_proxy(url):
     return f"{proxy.hostname}:{proxy.port or 80}", headers
 
 
-def timeout_transport(url, headers=()):
+def timeout_transport(url, headers=(), timeout=None, gzip_requests=False):
     """An xmlrpc transport for `url` that gives up after REMOTE_TIMEOUT instead of hanging.
 
     ServerProxy ignores its own `headers` when given a transport, so they come here. Behind
     a proxy (see environment_proxy) the connection is a tunnel (CONNECT) for http too.
+    `timeout` replaces REMOTE_TIMEOUT; the transport's attribute of that name can be set
+    before each call. `gzip_requests`: the server is known to read compressed requests.
     """
     base = (
         xmlrpc.client.SafeTransport
@@ -188,6 +151,9 @@ def timeout_transport(url, headers=()):
 
     class TimeoutTransport(base):
         gzip_requests = False  # set once the server announced that it reads them
+        timeout = (
+            None  # seconds for the connect and for each read, instead of REMOTE_TIMEOUT
+        )
 
         def make_connection(self, host):
             if proxy:
@@ -199,7 +165,9 @@ def timeout_transport(url, headers=()):
                     connection.set_tunnel(server, headers=proxy_headers)
             else:
                 connection = super().make_connection(host)
-            connection.timeout = REMOTE_TIMEOUT
+            connection.timeout = self.timeout or REMOTE_TIMEOUT
+            if connection.sock:  # kept alive: the new timeout is for the next read
+                connection.sock.settimeout(connection.timeout)
             return connection
 
         def send_content(self, connection, request_body):
@@ -208,11 +176,15 @@ def timeout_transport(url, headers=()):
                 request_body = gzip.compress(request_body, compresslevel=6)
             super().send_content(connection, request_body)
 
-    return TimeoutTransport(headers=headers)
+    transport = TimeoutTransport(headers=headers)
+    transport.timeout = timeout
+    transport.gzip_requests = gzip_requests
+    return transport
 
 
 class RemoteDB:
-    """testmon.net (an xmlrpc proxy) behind the interface of db.DB.
+    """testmon.net (an xmlrpc proxy) behind the interface of db.DB: the calls of a server
+    without protocol 2 (stores.CallsStore makes them).
 
     Until the tests to run are determined, a failed call raises and TestmonData falls back to
     the local .testmondata. After that (`lenient`) the pytest run must go on: the first failure
@@ -228,6 +200,10 @@ class RemoteDB:
         self._proxy = proxy
         self.lenient = False
         self.failed = False
+
+    @property
+    def proxy(self):
+        return self._proxy
 
     def __getattr__(self, name):
         def call(*args):
@@ -262,7 +238,14 @@ class RemoteDB:
             pass
 
 
-class TestmonData:  # pylint: disable=too-many-instance-attributes
+class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
+    """The test results of a run: which tests it has to execute, and what it finds out.
+
+    It asks one store (`plan`) and tells every receiver (`report`); see testmon/stores.py.
+    The store is the local .testmondata or testmon.net; with testmon.net, .testmondata is
+    what the run continues with when no plan comes, and a second receiver with --tmnet-mirror.
+    """
+
     __test__ = False
 
     def __init__(
@@ -293,7 +276,27 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         self.stable_files = None
         self.failing_tests = None
         self.failed_test_names = None
-        self.transports = None
+        self.skip_files = set()  # test files with stable tests only: not collected
+        # Those of them whose tests the plan does not name: all their tests are stable.
+        self.unlisted_files = set()
+        # {test file: digest} of the files where only the named tests run, if the
+        # others are those the plan expects (codec.names_digest).
+        self.checked_files = {}
+        self.mismatched_files = set()  # those of them where pytest collected others
+        # What the collection hands over is not all of a file (an xdist controller).
+        self.partly_collected = False
+        self.explicit_files = set()  # the files pytest was started for
+        self.unchanged_files = 0
+        self.store = None  # answers `plan`
+        self.receivers = []  # get the facts
+        self.plan = None
+        self._environment = None  # (name, python version, packages)
+        self._metadata = {}
+        self._connect = None
+        self._url = None
+        self._opened = False  # the receivers have the `run` fact
+        self._executed = [0, 0.0]  # tests that had to run, and their seconds
+        self._settings = {}
 
     @classmethod
     def for_local_run(  # pylint: disable=too-many-arguments
@@ -304,19 +307,25 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         system_packages=None,
         python_version=None,
         mirror=False,
+        connect=None,
+        url=None,
     ):
+        """`database`: an xmlrpc proxy of testmon.net, instead of the local .testmondata.
+        `connect(path, timeout)` makes more proxies of that server (see stores.RemoteStore)."""
         instance = cls(rootdir, database=database, readonly=False)
         instance._init_for_local_run(
-            environment, system_packages, python_version, mirror
+            environment, system_packages, python_version, mirror, connect, url
         )
         return instance
 
-    def _init_for_local_run(
+    def _init_for_local_run(  # pylint: disable=too-many-arguments
         self,
         environment=None,
         system_packages=None,
         python_version=None,
         mirror=False,
+        connect=None,
+        url=None,
     ):
         """Internal method to initialize for local run."""
         self.environment = environment if environment else "default"
@@ -328,68 +337,91 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         if not python_version:
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
-        self._initiate_args = (self.environment, system_packages, python_version)
+        self._environment = (self.environment, python_version, system_packages)
         # Only testmon.net uses the commits, so only then `git` is asked for them.
         heads = git_heads(self.rootdir) if isinstance(self.db, RemoteDB) else []
-        # Initiate execution (controller or single process)
+        self._metadata = {
+            "tm_client_version": TM_CLIENT_VERSION,
+            "git_head_sha": heads[0] if heads else git_current_head(),
+            # A server that does not know a key ignores it.
+            "git_heads": heads,
+            "ci": os.environ.get("CI"),
+        }
+        self._connect, self._url = connect, url
         try:
-            result = self.db.initiate_execution(
-                *self._initiate_args,
-                {
-                    "tm_client_version": TM_CLIENT_VERSION,
-                    "git_head_sha": heads[0] if heads else git_current_head(),
-                    # A server that does not know a key ignores it.
-                    "git_heads": heads,
-                    "ci": os.environ.get("CI"),
-                },
-            )
-            self._set_execution(result)
-            if isinstance(self.db, RemoteDB):
-                self.db.use(result)
-        except REMOTE_ERRORS as exc:
-            if not isinstance(self.db, RemoteDB):
-                raise
-            self._fall_back_to_local(exc)
-        else:
-            try:
-                self.transports = self._open_transports(mirror)
-            except Exception:
-                self._close_storage()  # testmon.net is open, and nobody else closes it
-                raise
+            self._open_stores(mirror)
+        except Exception:
+            self._close_storage()  # testmon.net is open, and nobody else closes it
+            raise
 
-    def _open_transports(self, mirror) -> Transports:
-        """Write to the storage in use; with `mirror`, testmon.net also to .testmondata."""
-        transports = [Transport(self.db, self.exec_id)]
-        if mirror and isinstance(self.db, RemoteDB):
-            local = db.DB(os.path.join(self.rootdir, get_data_file_path()))
-            local_exec = local.initiate_execution(*self._initiate_args, {})
-            transports.append(Transport(local, local_exec["exec_id"]))
-        return Transports(transports)
+    def _question(self):
+        return Question(
+            self._environment, self.source_tree, self._metadata, self.explicit_files
+        )
+
+    def _data_file(self):
+        return os.path.join(self.rootdir, get_data_file_path())
+
+    def _open_stores(self, mirror=False):
+        """The store to ask and the receivers of the facts. .testmondata is opened here
+        (its execution is its environment); testmon.net is first reached by `plan`."""
+        if isinstance(self.db, RemoteDB):
+            self.store = RemoteStore(
+                self.db.proxy,
+                self.rootdir,
+                self._data_file(),
+                connect=self._connect,
+                url=self._url,
+            )
+            self.exec_id = self.store.run
+            self.receivers = [self.store]
+            if mirror:
+                self.receivers.append(self._local_store())
+        else:
+            self.store = CallsStore(self.db, self.rootdir)
+            self.receivers = [self.store]
+            self._opened_store(self.store)
+
+    def _local_store(self):
+        local = CallsStore(db.DB(self._data_file()), self.rootdir)
+        local.open(self._environment)
+        return local
+
+    def _opened_store(self, store):
+        """Take what a store of calls says when it opens its execution."""
+        self.exec_id = store.open(self._environment, self._metadata)
+        self.system_packages_change = store.packages_changed
+        self.files_of_interest = store.files_of_interest
 
     def _close_storage(self):
-        """Close what the run writes to; before the transports exist, only the database."""
-        transports, self.transports = self.transports, None
-        database, self.db = self.db, None
-        if transports is not None:
-            transports.close()
-        elif database is not None:
+        """Close what the run asks and writes to: the facts are handed over first."""
+        receivers, self.receivers = self.receivers, []
+        database, self.db, self.store = self.db, None, None
+        for receiver in receivers:
+            receiver.close()
+        if database is not None and not any(
+            getattr(receiver, "database", None) is database for receiver in receivers
+        ):
             database.close()
 
     def _fall_back_to_local(self, exc):
+        """No plan from testmon.net: the run continues with .testmondata. What it finds
+        out still goes to a testmon.net of protocol 2: every batch stands alone."""
         logger.error(
             "%r error when communicating with testmon.net. (falling back to"
             " .testmondata locally)",
             exc,
         )
-        self._close_storage()
-        self.db = db.DB(os.path.join(self.rootdir, get_data_file_path()))
-        self._set_execution(self.db.initiate_execution(*self._initiate_args, {}))
-        self.transports = self._open_transports(mirror=False)
-
-    def _set_execution(self, result):
-        self.exec_id = result["exec_id"]
-        self.system_packages_change = result["packages_changed"]
-        self.files_of_interest = result["filenames"]
+        remote, mirrors = self.receivers[0], self.receivers[1:]
+        local = mirrors[0] if mirrors else self._local_store()
+        if isinstance(remote, RemoteStore):
+            remote.no_plan()
+            self.receivers = [local, remote]
+        else:
+            self.receivers = [local]
+            remote.close()
+        self.db, self.store = local.database, local
+        self._opened_store(local)
 
     @classmethod
     def for_worker(  # pylint: disable=too-many-arguments
@@ -432,6 +464,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
     def close_connection(self):
         """Release the storage: the sqlite connection, or the transport of a tmnet proxy.
+        With testmon.net this waits, within a budget, until the facts are handed over.
 
         Idempotent. Tests that inspect the data after a run reopen it (see tests/lib4tests.py).
         """
@@ -446,6 +479,18 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
     @property
     def all_tests(self):
         return self.db.all_test_executions(self.exec_id)
+
+    def is_stable(self, test_name):
+        """The test need not run: the plan says so by its name, or by its file (a file that
+        is stable as a whole, or one where only the named tests run)."""
+        if test_name in self.stable_test_names:
+            return test_name not in self.failed_test_names
+        file = home_file(test_name)
+        return file in self.unlisted_files or (
+            file in self.checked_files
+            and file not in self.mismatched_files
+            and test_name not in self.plan.tests
+        )
 
     def get_tests_fingerprints(self, nodes_files_lines, reports) -> TestExecutions:
         test_executions_fingerprints = {}
@@ -466,143 +511,174 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
                     )
 
             deps_n_outcomes.update(process_result(reports[context]))
-            deps_n_outcomes["forced"] = context in self.stable_test_names and (
-                context not in self.failing_tests
-            )
+            deps_n_outcomes["forced"] = self.is_stable(context)
             test_executions_fingerprints[context] = deps_n_outcomes
         return test_executions_fingerprints
 
-    def sync_db_fs_tests(self, retain):
-        collected = retain.union(set(self.stable_test_names))
-        known = set(self.all_tests)
-        test_execution_file_fps = not_run_yet(collected - known)
-        if test_execution_file_fps:
-            self.save_test_execution_file_fps(test_execution_file_fps)
-        self.transports.insert_tests_unknown_to_mirrors(collected | known, not_run_yet)
+    def sync_db_fs_tests(self, retain, complete=True):
+        """After collection: tell the stores which tests the collected files have.
 
-        self.transports.delete_test_executions(self._tests_to_forget(retain, collected))
+        retain: the tests that were collected. Without `complete` they may not be all the
+        tests of their files (pytest was asked for some of them): then no test is forgotten.
 
-    def _tests_to_forget(self, retain, collected):
-        """The known tests that are neither collected nor stable: they are gone.
-
-        Except in a file this run may not have collected at all (pytest was started for
-        another path) which still has stable tests. Forgetting only the affected tests of
-        such a file would leave it with stable tests alone: it would be skipped at collection
-        from then on, and the forgotten tests would never run with the change that affected
-        them.
+        A known test that is not there any more is forgotten with the list of its file.
+        Where the tests are known by name (.testmondata), so are the tests of a file that
+        was not collected at all, unless the file exists and has stable tests: pytest may
+        have been started for another path. Forgetting only the affected tests of such a
+        file would leave it with stable tests alone: it would be skipped at collection
+        from then on, and the forgotten tests would never run with the change that
+        affected them.
         """
-        collected_files = {home_file(test_name) for test_name in retain}
-        files_with_stable_tests = {
-            home_file(test_name) for test_name in self.stable_test_names
-        }
-        to_forget = []
-        for test_name in set(self.all_tests) - collected:
-            file = home_file(test_name)
-            if (
-                file in collected_files
-                or file not in files_with_stable_tests
-                or not os.path.exists(os.path.join(self.rootdir, file))
-            ):
-                to_forget.append(test_name)
-        return to_forget
-
-    def determine_stable(self):
-        """Decide which tests are affected; with testmon.net, any failure means .testmondata."""
-        if not isinstance(self.db, RemoteDB):
-            self._determine_stable()
-            return
-        try:
-            self._determine_stable()
-        except REMOTE_ERRORS as exc:
-            self._fall_back_to_local(exc)
-            self._determine_stable()
-        else:
-            self.db.lenient = True
-
-    def _determine_stable(self):
-        files_fshas = {}
-        for filename in self.files_of_interest:
-            module = self.source_tree.get_file(filename)
-            if module:
-                files_fshas[filename] = module.fs_fsha
-
-        files_mhashes = {}
-        while True:
-            # Compare the fshas from disk to the fshas in the database and get files
-            # where the fsha is not in database.
-            unknown = self.db.fetch_unknown_files(files_fshas, self.exec_id)
-
-            # Get the mhashes for the files from above
-            files_mhashes.update(
-                collect_mhashes(
-                    self.source_tree, [f for f in unknown if f not in files_mhashes]
-                )
+        files, stable = {}, {}
+        for test_name in retain:
+            files.setdefault(home_file(test_name), set()).add(test_name)
+        named = self.plan is None or self.plan.stable is not None
+        # testmon.net gets what was collected, nothing else: it keeps the list.
+        for test_name in (self.stable_test_names or ()) if named else ():
+            stable.setdefault(home_file(test_name), set()).add(test_name)
+        for file in files:
+            # An xdist worker deselects the stable tests: they are not among the collected.
+            files[file].update(stable.get(file, ()))
+        collected = {
+            # From testmon.net the stable tests are not known by name. What an xdist
+            # worker is left with is then not all of a file: report_collected follows.
+            file: (
+                sorted(test_names),
+                complete and (named or not self.partly_collected),
             )
-            # Reading a file for its mhashes shows if it changed since git was asked for
-            # its fsha. The storage keeps its verdict under the fsha, so it must get the
-            # fsha of what was read; it may then see other files as unknown.
-            if not self._take_fshas_of_what_was_read(files_fshas, unknown):
-                break
-
-        tests = self.db.determine_tests(
-            self.exec_id, {filename: files_mhashes[filename] for filename in unknown}
-        )
-        affected_tests, self.failing_tests = tests["affected"], tests["failing"]
-
-        self.all_files = set(self.db.filenames(self.exec_id))
-        self.unstable_test_names = set()
-        self.unstable_files = set()
-
-        for fingerprint_miss in affected_tests:
-            self.unstable_test_names.add(fingerprint_miss)
-            self.unstable_files.add(fingerprint_miss.split("::", 1)[0])
-
-        # Everything the selection needs is read here, while a failure of testmon.net still
-        # means falling back; a later, lenient read would return "no tests failed".
-        all_tests = self.all_tests
-        self.failed_test_names = {
-            test_name for test_name, result in all_tests.items() if result["failed"]
+            for file, test_names in files.items()
         }
-        self.stable_test_names = set(all_tests) - self.unstable_test_names
-        self.stable_files = set(self.all_files) - self.unstable_files
+        for file in self.plan.files if self.plan and named else ():
+            if file in files or file in self.skip_files:
+                continue
+            if file not in stable:
+                collected[file] = ([], True)
+            elif not os.path.exists(os.path.join(self.rootdir, file)):
+                collected[file] = (sorted(stable[file]), True)
+        if collected:
+            self._report({"fact": "collected", "files": collected})
 
-    def _take_fshas_of_what_was_read(self, files_fshas, filenames):
-        """Update files_fshas for the files that changed since git was asked; True if any."""
-        changed = False
-        for filename in filenames:
-            module = self.source_tree.get_file(filename)
-            fsha = module.fs_fsha if module else None
-            if files_fshas.get(filename) != fsha:
-                changed = True
-                if fsha is None:
-                    del files_fshas[filename]
-                else:
-                    files_fshas[filename] = fsha
-        return changed
+    def report_collected(self, files, complete=True):
+        """All the tests of collected files, as an xdist worker found them: {test file:
+        names}. The controller hears only of the tests a worker is left with: not of
+        those testmon deselected, and not of those pytest was not started for."""
+        if files and self.plan is not None:
+            self._report(
+                {
+                    "fact": "collected",
+                    "files": {
+                        file: (sorted(names), complete) for file, names in files.items()
+                    },
+                }
+            )
+
+    def determine_stable(self, explicit_files=()):
+        """Ask which tests are affected; with testmon.net, any failure means .testmondata.
+
+        explicit_files: the files pytest was started for. It collects them whatever the
+        plan says, so the plan has to say which of their tests to run.
+        """
+        self.explicit_files = set(explicit_files)
+        if (
+            self.store is None
+        ):  # not made by for_local_run: tests that look at a run's data
+            self._open_stores()
+        if not isinstance(self.db, RemoteDB):
+            plan = self.store.plan(self._question())
+        else:
+            try:
+                plan = self._plan_remote()
+            except REMOTE_ERRORS as exc:
+                self._fall_back_to_local(exc)
+                plan = self.store.plan(self._question())
+        self._take(plan)
+        # The receivers learn about the run now; a testmon.net of protocol 2 with it.
+        self._report()
+
+    def _plan_remote(self):
+        try:
+            return self.store.plan(self._question())
+        except NotSupported:
+            # The server does not have protocol 2: the calls every release made.
+            self.store.abandon()
+            self.store = self.receivers[0] = CallsStore(self.db, self.rootdir)
+            self._opened_store(self.store)
+            return self.store.plan(self._question())
+
+    def _take(self, plan):
+        """The selection of the run, from the plan of its store."""
+        self.plan = plan
+        self._settings = dict(plan.settings)
+        self.system_packages_change = plan.packages_changed
+        self.unstable_test_names = {
+            name for name, (state, _) in plan.tests.items() if state != FAILED
+        }
+        self.failed_test_names = {
+            name for name, (state, _) in plan.tests.items() if state == FAILED
+        }
+        self.failing_tests = sorted(self.failed_test_names)
+        # A test that failed and is not affected counts as stable, and runs again.
+        self.stable_test_names = (
+            set(plan.stable or ()) | set(plan.deselect) | self.failed_test_names
+        )
+        self.skip_files = {
+            file for file, status in plan.files.items() if status == SKIP
+        }
+        named_files = {home_file(name) for name in plan.tests}
+        self.unstable_files = {home_file(name) for name in self.unstable_test_names} | {
+            file
+            for file, status in plan.files.items()
+            if status == RUN_ALL and file not in named_files
+        }
+        if plan.stable is None:
+            # testmon.net names the tests to run. In a file to collect, the others
+            # are deselected if they are those the plan expects there; where it does
+            # not know the tests of the file, it names the stable ones.
+            self.unlisted_files = set(self.skip_files)
+            self.checked_files = dict(plan.expected)
+        else:
+            self.unlisted_files, self.checked_files = set(), {}
+        self.mismatched_files = set()
+        if plan.all_files is None:
+            # testmon.net tells about the test files, and how many files it knows.
+            self.all_files = set(plan.files)
+            self.stable_files = set(self.skip_files)
+            self.unchanged_files = max(plan.known_files - len(self.unstable_files), 0)
+        else:
+            self.all_files = set(plan.all_files)
+            self.stable_files = self.all_files - self.unstable_files
+            self.unchanged_files = len(self.stable_files)
 
     @property
     def avg_durations(self) -> dict:
         stats = defaultdict(lambda: {"test_execution": 0, "sum_duration": 0})
 
-        for (
-            test_execution_id,
-            report,
-        ) in self.all_tests.items():  # pylint: disable=no-member
-            if report:
-                class_name = get_test_execution_class_name(test_execution_id)
-                module_name = get_test_execution_module_name(test_execution_id)
+        if self.plan is None:  # not asked yet: what the storage has
+            durations = {
+                name: outcome.get("duration")
+                for name, outcome in self.all_tests.items()
+            }
+        else:
+            durations = {
+                **(self.plan.stable or {}),
+                **self.plan.deselect,
+                **{name: duration for name, (_, duration) in self.plan.tests.items()},
+            }
+        for test_execution_id, duration in durations.items():
+            class_name = get_test_execution_class_name(test_execution_id)
+            module_name = get_test_execution_module_name(test_execution_id)
 
-                stats[test_execution_id]["test_execution"] += 1
-                stats[test_execution_id]["sum_duration"] = report.get("duration") or 0
-                if class_name:
-                    stats[class_name]["test_execution"] += 1
-                    stats[class_name]["sum_duration"] += stats[test_execution_id][
-                        "sum_duration"
-                    ]
-                stats[module_name]["test_execution"] += 1
-                stats[module_name]["sum_duration"] += stats[test_execution_id][
+            stats[test_execution_id]["test_execution"] += 1
+            stats[test_execution_id]["sum_duration"] = duration or 0
+            if class_name:
+                stats[class_name]["test_execution"] += 1
+                stats[class_name]["sum_duration"] += stats[test_execution_id][
                     "sum_duration"
                 ]
+            stats[module_name]["test_execution"] += 1
+            stats[module_name]["sum_duration"] += stats[test_execution_id][
+                "sum_duration"
+            ]
 
         durations = defaultdict(lambda: 0)
         for key, stats in stats.items():
@@ -610,14 +686,77 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
         return durations
 
+    def _report(self, *facts):
+        """Hand facts to every receiver; the first time, the `run` fact goes ahead of them."""
+        if not self._opened:
+            self._opened = True
+            facts = (
+                {
+                    "fact": "run",
+                    "environment": self._environment,
+                    "metadata": self._metadata,
+                },
+                *facts,
+            )
+        for receiver in self.receivers:
+            receiver.report(list(facts))
+
     def save_test_execution_file_fps(self, test_executions_fingerprints):
-        self.transports.insert_test_file_fps(test_executions_fingerprints)
+        for outcome in test_executions_fingerprints.values():
+            if "duration" in outcome and not outcome.get("forced"):
+                self._executed[0] += 1
+                self._executed[1] += outcome.get("duration") or 0
+        self._report({"fact": "results", "tests": test_executions_fingerprints})
 
     def finish_execution(self, duration, select):
-        self.transports.finish_execution(duration, select)
+        saved_time, all_time, saved_tests, all_tests = self._run_stats()
+        self._report(
+            {
+                "fact": "finish",
+                "duration": duration,
+                "select": bool(select),
+                "tests_all": all_tests,
+                "tests_saved": saved_tests,
+                "time_all": all_time,
+                "time_saved": saved_time,
+            }
+        )
+
+    def _run_stats(self):
+        """(seconds saved, of all, tests saved, of all) of this run, as far as the plan
+        tells: the stable tests are saved, and the others ran."""
+        stable_tests = self.plan.stable_tests if self.plan else 0
+        stable_seconds = self.plan.stable_seconds if self.plan else 0.0
+        return (
+            stable_seconds,
+            stable_seconds + self._executed[1],
+            stable_tests,
+            stable_tests + self._executed[0],
+        )
 
     def fetch_saving_stats(self, select):
-        return self.db.fetch_saving_stats(self.exec_id, select)
+        """Of this run and of all runs: seconds saved, of all, tests saved, of all."""
+        if hasattr(self.store, "saving_stats"):
+            return self.store.saving_stats(select)
+        prefix = "" if select else "potential_"
+        run = self._run_stats()
+        return (
+            *run,
+            *(
+                (self._settings.get(prefix + name) or 0) + this_run
+                for name, this_run in zip(
+                    ("time_saved", "time_all", "tests_saved", "tests_all"), run
+                )
+            ),
+        )
+
+    def setting(self, name):
+        """A project-wide value, as the plan brought it (or as this run set it)."""
+        return self._settings.get(name)
+
+    def set_setting(self, name, value):
+        self._settings[name] = value
+        self._report({"fact": "set", "name": name, "value": value})
 
 
 def get_test_execution_class_name(node_id):
