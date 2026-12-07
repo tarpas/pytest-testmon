@@ -109,6 +109,26 @@ def should_include(cov, filename):
     return cov._should_trace(str(filename), None).trace
 
 
+def foreign_coverages():
+    """The coverages measuring now which this package did not start, from coverage.py's own stack.
+
+    Asked for only by a session which a running test started: there the measuring one may
+    belong to a testmon installed under another name, which selects testmon's own tests.
+    """
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        return []
+    try:
+        from coverage.collector import Collector  # pylint: disable=import-outside-toplevel
+
+        owners = [
+            getattr(collector.should_trace, "__self__", None)
+            for collector in Collector._collectors
+        ]
+    except (ImportError, AttributeError):
+        return []
+    return [cov for cov in owners if isinstance(cov, Coverage)]
+
+
 def outer_patterns(cov):
     """The include patterns of a coverage which stops measuring while another one runs."""
     return list(cov.config.run_include or []) + [
@@ -833,6 +853,7 @@ class TestmonCollector:
         # measures for the outer ones too: `own_include` tells its files from theirs.
         self.own_include = None
         self.outer_cov = None
+        self.foreign_covs = []
 
     def start_cov(self):
         if not self.cov._started:
@@ -856,6 +877,16 @@ class TestmonCollector:
     def setup_coverage(self, subprocess=False):
         # Before the coverage of this session's pytest-cov joins the stack.
         outer_stack = list(TestmonCollector.coverage_stack)
+        own_cov_plugin = (
+            self.cov_plugin.cov_controller.cov
+            if self.cov_plugin and self.cov_plugin._started
+            else None
+        )
+        self.foreign_covs = [
+            cov
+            for cov in foreign_coverages()
+            if cov is not own_cov_plugin and cov not in outer_stack
+        ]
         params = {
             "include": [os.path.join(self.rootdir, "*")],
             "omit": {
@@ -890,11 +921,14 @@ class TestmonCollector:
         if subprocess:
             self.setup_subprocess(params["include"])
         outer_include = [
-            pattern for cov in outer_stack for pattern in outer_patterns(cov)
+            pattern
+            for cov in outer_stack + self.foreign_covs
+            for pattern in outer_patterns(cov)
         ]
         if outer_include:
             self.own_include = list(params["include"])
-            self.outer_cov = outer_stack[-1]
+            # A foreign one needs no help: coverage.py resumes it whenever this one stops.
+            self.outer_cov = outer_stack[-1] if outer_stack else None
             params["include"] = list(set(self.own_include + outer_include))
         self.cov = Coverage(data_file=self.sub_cov_file, config_file=False, **params)
         self.cov._warn_no_data = False
@@ -953,7 +987,7 @@ class TestmonCollector:
         """Give every coverage this one took over from the lines of the files it measures."""
         stack = TestmonCollector.coverage_stack
         if stack and stack[-1] == self.cov:
-            for cov in stack[:-1]:
+            for cov in stack[:-1] + self.foreign_covs:
                 cov.get_data().add_lines(
                     {
                         file: lines
