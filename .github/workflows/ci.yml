@@ -19,8 +19,8 @@ jobs:
         # same cache key as tox on ubuntu 3.11, which saves the fuller cache
         save-cache: false
     - run: uv sync --locked
-    - run: uv run ruff check testmon/ tests/
-    - run: uv run ruff format --check testmon/ tests/
+    - run: uv run ruff check testmon/ tests/ dogfood/
+    - run: uv run ruff format --check testmon/ tests/ dogfood/
 
   tox:
     runs-on: ${{ matrix.os }}
@@ -36,6 +36,8 @@ jobs:
           - xdist-cov7-py311
           - xdist-cov6-covmain-py311
         include:
+          - { os: ubuntu-latest, python-version: '3.11', tox-env: dogfood-release }
+          - { os: ubuntu-latest, python-version: '3.11', tox-env: dogfood-head }
           - { os: ubuntu-latest, python-version: '3.14', tox-env: pytest9-py314 }
           - { os: ubuntu-latest, python-version: '3.15', tox-env: pytest9-py315 }
     steps:
@@ -47,5 +49,11 @@ jobs:
       with:
         enable-cache: true
     - run: uv sync --locked
+    - uses: actions/cache@v5
+      if: startsWith(matrix.tox-env, 'dogfood-')
+      with:
+        path: .testmondata-stable-${{ matrix.tox-env }}
+        key: ${{ matrix.tox-env }}-${{ runner.os }}-${{ github.sha }}
+        restore-keys: ${{ matrix.tox-env }}-${{ runner.os }}-
     # Keep the plain pytest environments free of pytest-xdist.
     - run: uv run tox -e ${{ matrix.tox-env }} -- ${{ startsWith(matrix.tox-env, 'xdist-') && '-n 2' || '' }} tests
