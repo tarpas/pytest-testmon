@@ -1,3 +1,4 @@
+import fnmatch
 import gzip
 import hashlib
 import os
@@ -6,6 +7,7 @@ import sys
 import sysconfig
 import textwrap
 from base64 import b64encode
+from contextlib import contextmanager
 from functools import lru_cache
 from collections import defaultdict
 import xmlrpc.client
@@ -105,6 +107,35 @@ class SourceTree:
 @lru_cache(maxsize=1000)
 def should_include(cov, filename):
     return cov._should_trace(str(filename), None).trace
+
+
+def foreign_coverages():
+    """The coverages measuring now which this package did not start, from coverage.py's own stack.
+
+    Asked for only by a session which a running test started: there the measuring one may
+    belong to a testmon installed under another name, which selects testmon's own tests.
+    """
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        return []
+    try:
+        from coverage.collector import Collector  # pylint: disable=import-outside-toplevel
+
+        owners = [
+            getattr(collector.should_trace, "__self__", None)
+            for collector in Collector._collectors
+        ]
+    except (ImportError, AttributeError):
+        return []
+    return [cov for cov in owners if isinstance(cov, Coverage)]
+
+
+def outer_patterns(cov):
+    """The include patterns of a coverage which stops measuring while another one runs."""
+    return list(cov.config.run_include or []) + [
+        os.path.join(os.path.abspath(source), "*")
+        for source in cov.config.source or []
+        if os.path.isdir(source)
+    ]
 
 
 REMOTE_TIMEOUT = 60  # seconds, for the connect and for each read
@@ -817,6 +848,12 @@ class TestmonCollector:
         self.check_stack = []
         self.is_started = False
         self._interrupted_at = None
+        # Set when another collector was measuring as this one took over (testmon's own suite:
+        # a session started by a test). Only one coverage can trace at a time, so this one
+        # measures for the outer ones too: `own_include` tells its files from theirs.
+        self.own_include = None
+        self.outer_cov = None
+        self.foreign_covs = []
 
     def start_cov(self):
         if not self.cov._started:
@@ -838,6 +875,18 @@ class TestmonCollector:
             TestmonCollector.coverage_stack[-1].start()
 
     def setup_coverage(self, subprocess=False):
+        # Before the coverage of this session's pytest-cov joins the stack.
+        outer_stack = list(TestmonCollector.coverage_stack)
+        own_cov_plugin = (
+            self.cov_plugin.cov_controller.cov
+            if self.cov_plugin and self.cov_plugin._started
+            else None
+        )
+        self.foreign_covs = [
+            cov
+            for cov in foreign_coverages()
+            if cov is not own_cov_plugin and cov not in outer_stack
+        ]
         params = {
             "include": [os.path.join(self.rootdir, "*")],
             "omit": {
@@ -871,6 +920,16 @@ class TestmonCollector:
                 )
         if subprocess:
             self.setup_subprocess(params["include"])
+        outer_include = [
+            pattern
+            for cov in outer_stack + self.foreign_covs
+            for pattern in outer_patterns(cov)
+        ]
+        if outer_include:
+            self.own_include = list(params["include"])
+            # A foreign one needs no help: coverage.py resumes it whenever this one stops.
+            self.outer_cov = outer_stack[-1] if outer_stack else None
+            params["include"] = list(set(self.own_include + outer_include))
         self.cov = Coverage(data_file=self.sub_cov_file, config_file=False, **params)
         self.cov._warn_no_data = False
         force_context_capable_core(self.cov)
@@ -913,27 +972,47 @@ class TestmonCollector:
             or self._interrupted_at
         ):
             self.cov.stop()
-            nodes_files_lines, lines_data = self.get_nodes_files_lines(
-                dont_include=self._interrupted_at
-            )
-
-            if (
-                len(TestmonCollector.coverage_stack) > 1
-                and TestmonCollector.coverage_stack[-1] == self.cov
-            ):
-                filtered_lines_data = {
-                    file: data
-                    for file, data in lines_data.items()
-                    if should_include(TestmonCollector.coverage_stack[-2], file)
-                }
-                TestmonCollector.coverage_stack[-2].get_data().add_lines(
-                    filtered_lines_data
+            with self.outer_measuring():
+                nodes_files_lines, lines_data = self.get_nodes_files_lines(
+                    dont_include=self._interrupted_at
                 )
+                self.forward_lines(lines_data)
 
             self.cov.erase()
             self.cov.start()
             self.batched_test_names = set()
         return nodes_files_lines
+
+    def forward_lines(self, lines_data):
+        """Give every coverage this one took over from the lines of the files it measures."""
+        stack = TestmonCollector.coverage_stack
+        if stack and stack[-1] == self.cov:
+            for cov in stack[:-1] + self.foreign_covs:
+                cov.get_data().add_lines(
+                    {
+                        file: lines
+                        for file, lines in lines_data.items()
+                        if should_include(cov, file)
+                    }
+                )
+
+    @contextmanager
+    def outer_measuring(self):
+        """While this collector is stopped, the one it took over from measures again."""
+        outer = self.outer_cov
+        if outer is None or outer._started:
+            yield
+            return
+        outer.start()
+        try:
+            yield
+        finally:
+            outer.stop()
+
+    def is_own(self, file):
+        return self.own_include is None or any(
+            fnmatch.fnmatchcase(file, pattern) for pattern in self.own_include
+        )
 
     def get_nodes_files_lines(self, dont_include):
         cov_data: CoverageData = self.cov.get_data()
@@ -941,6 +1020,9 @@ class TestmonCollector:
         nodes_files_lines = {}
         files_lines = {}
         for file in files:
+            if not self.is_own(file):  # measured for an outer collector only
+                files_lines[file] = set(cov_data.lines(file) or ())
+                continue
             relfilename = cached_relpath(file, self.rootdir)
 
             contexts_by_lineno = cov_data.contexts_by_lineno(file)
@@ -969,6 +1051,15 @@ class TestmonCollector:
                 cov.stop()
         if self.cov._started:
             self.cov.stop()
+            with self.outer_measuring():
+                # What ran since the last batch: the session's finish, mostly.
+                cov_data = self.cov.get_data()
+                self.forward_lines(
+                    {
+                        file: set(cov_data.lines(file) or ())
+                        for file in cov_data.measured_files()
+                    }
+                )
             TestmonCollector.coverage_stack.pop()
         if self.sub_cov_file:
             os.remove(self.sub_cov_file + "_rc")

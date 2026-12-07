@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import pytest
+from coverage import Coverage
 import textwrap
 
 from array import array
@@ -209,7 +210,76 @@ class TestTestmonRecursive:
         testmon.close()
 
         parent_testmon.discard_current()
-        assert not parent_testmon.cov.get_data().measured_files()
+        # Under testmon's own tracking the parent also holds the lines of the outer run.
+        assert not [
+            file
+            for file in parent_testmon.cov.get_data().measured_files()
+            if "child_rootdir" in file
+        ]
+
+    def test_child_measures_for_the_parent(self, testdir):
+        # testmon's own suite: a session started by a test takes over the measuring. What it
+        # sees of the parent's files belongs to the parent's test, and to none of its own.
+        parent_dir = testdir.mkdir("parent_rootdir")
+        parent_dir.join("selftrack_parent_dep.py").write(
+            "def f(x):\n    return x + 1\ndef h(x):\n    return x + 2\n"
+        )
+        child_dir = testdir.mkdir("child_rootdir")
+        child_dir.join("selftrack_child_dep.py").write("def g(x):\n    return x + 1\n")
+        testdir.syspathinsert(parent_dir)
+        testdir.syspathinsert(child_dir)
+        import selftrack_child_dep  # pylint: disable=import-error,import-outside-toplevel
+        import selftrack_parent_dep  # pylint: disable=import-error,import-outside-toplevel
+
+        parent = CoreTestmon(rootdir=str(parent_dir))
+        parent.start_testmon("outer")
+        child = CoreTestmon(rootdir=str(child_dir))
+        child.start_testmon("inner")
+        selftrack_parent_dep.f(1)
+        selftrack_child_dep.g(1)
+        inner = child.get_batch_coverage_data()
+        selftrack_parent_dep.h(1)  # after the child's last batch
+        child.close()
+        outer = parent.get_batch_coverage_data()
+        parent.close()
+
+        # Besides the dependency, each test has an entry for its "home file", its own name here.
+        assert inner == {"inner": {"inner": {1}, "selftrack_child_dep.py": {2}}}
+        assert outer == {"outer": {"outer": {1}, "selftrack_parent_dep.py": {2, 4}}}
+
+    def test_child_measures_for_a_coverage_of_another_package(self, testdir):
+        # The selector of testmon's own suite is a testmon installed under another name: its
+        # coverage is not on this package's stack, only on coverage.py's.
+        parent_dir = testdir.mkdir("parent_rootdir")
+        parent_dir.join("selftrack_foreign_dep.py").write(
+            "def f(x):\n    return x + 1\ndef h(x):\n    return x + 2\n"
+        )
+        child_dir = testdir.mkdir("child_rootdir")
+        testdir.syspathinsert(parent_dir)
+        import selftrack_foreign_dep  # pylint: disable=import-error,import-outside-toplevel
+
+        foreign = Coverage(
+            data_file=None, config_file=False, include=[str(parent_dir.join("*"))]
+        )
+        foreign.set_option("run:core", "ctrace")
+        foreign._warn_no_data = False  # its lines come from the child
+        foreign.start()
+        try:
+            child = CoreTestmon(rootdir=str(child_dir))
+            child.start_testmon("inner")
+            selftrack_foreign_dep.f(1)
+            inner = child.get_batch_coverage_data()
+            selftrack_foreign_dep.h(1)  # after the child's last batch
+            child.close()
+        finally:
+            foreign.stop()
+
+        assert inner == {"inner": {"inner": {1}}}
+        measured = foreign.get_data()
+        assert measured.lines(str(parent_dir.join("selftrack_foreign_dep.py"))) == [
+            2,
+            4,
+        ]
 
     def test_shared_line_recorded_for_every_test_in_batch(self, testdir):
         # coverage's sys.monitoring core (its default on CPython 3.14+) records a
