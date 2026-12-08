@@ -507,6 +507,19 @@ class TestData:
             ) as td2:
                 assert td.exec_id != td2.exec_id
 
+    def test_fingerprint_versions_can_write_concurrently(self, testdir, monkeypatch):
+        with CoreTestmonData.for_local_run("") as first:
+            monkeypatch.setattr(
+                testmon_core,
+                "FINGERPRINT_VERSION",
+                testmon_core.FINGERPRINT_VERSION + 1,
+            )
+            with CoreTestmonData.for_local_run("") as second:
+                assert first.exec_id != second.exec_id
+                first.sync_db_fs_tests({"test_a.py::test_first"})
+                second.sync_db_fs_tests({"test_b.py::test_second"})
+            assert set(first.all_tests) == {"test_a.py::test_first"}
+
     def test_environment_same_packages(self, testdir):
         # environment differs in system_packages -> different execution id
         environemnt_name = "default"

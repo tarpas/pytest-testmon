@@ -29,7 +29,7 @@ import sqlite3
 from array import array
 from contextlib import contextmanager
 
-from testmon.common import TestExecutions
+from testmon.common import FINGERPRINT_POLICY_SEPARATOR, TestExecutions
 from testmon.process_code import CHECKUMS_ARRAY_TYPE
 
 DATA_VERSION = 18
@@ -742,6 +742,15 @@ class DB:  # pylint: disable=too-many-public-methods
     def fetch_or_create_environment(
         self, environment_name, system_packages, python_version
     ):
+        # A local store replaces the environment on a package change. Keep a
+        # separate slot per tracking policy so concurrent runs with different
+        # policies (including an older client) cannot delete each other's tests.
+        packages, separator, policy = system_packages.partition(
+            FINGERPRINT_POLICY_SEPARATOR
+        )
+        if separator:
+            environment_name += separator + policy
+            system_packages = packages
         with self.con as con:
             con.execute("BEGIN IMMEDIATE TRANSACTION")
             cursor = con.cursor()

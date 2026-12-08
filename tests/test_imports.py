@@ -2,7 +2,8 @@ import sys
 
 import pytest
 
-from testmon.imports import STAR, ImportGraph, parse_imports
+from testmon.imports import STAR, ImportGraph, imports_exports, parse_imports
+from testmon.process_code import Module
 
 
 def test_parse_imports():
@@ -34,6 +35,22 @@ def test_parse_imports():
 
 def test_parse_imports_syntax_error():
     assert parse_imports("def (:") == ([], {})
+
+
+def test_nested_scopes_keep_dependencies_without_rebinding_module_exports():
+    source = (
+        "if available:\n    from provider import value as shared\n"
+        "class C:\n    from other import shared\n"
+        "async def f():\n    from third import shared\n"
+    )
+    expected = (
+        [("provider", 0, "value"), ("other", 0, "shared"), ("third", 0, "shared")],
+        {"shared": ("provider", 0, "value")},
+    )
+    assert parse_imports(source) == expected
+    module = Module(source_code=source)
+    assert module.blocks
+    assert imports_exports(module.import_records) == expected
 
 
 def test_installed_packages_are_not_project_files():

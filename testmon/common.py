@@ -96,6 +96,11 @@ def drop_patch_version(system_packages):
     )
 
 
+# Package names and versions cannot contain this delimiter. Both storage
+# protocols carry the package string and use it to identify compatible results.
+FINGERPRINT_POLICY_SEPARATOR = ";fingerprint="
+
+
 #
 # .git utilities
 #

@@ -533,19 +533,16 @@ class TestmonXdistSync:
     def pytest_xdist_node_collection_finished(self, node, ids):  # pylint: disable=invalid-name
         self.await_nodes += -1
         if self.await_nodes == 0 and self.sync:
-            # `ids` are what the worker is left with after every deselection: whole
-            # files only if nothing but testmon deselected, and only where testmon
-            # knows by name what it deselected.
-            node.config.testmon_data.partly_collected = True
-            node.config.testmon_data.sync_db_fs_tests(
-                retain=set(ids), complete=not narrowed(node.config)
-            )
+            # Remember runnable tests even if the worker later crashes. Collection
+            # errors and deselection can both leave names out of this list.
+            node.config.testmon_data.sync_db_fs_tests(retain=set(ids), complete=False)
 
     def pytest_testnodedown(self, node, error):  # pylint: disable=unused-argument
         collected = getattr(node, "workeroutput", {}).get("testmon_collected")
-        if collected and self.sync:
-            node.config.testmon_data.report_collected(
-                collected, complete=not any("::" in arg for arg in node.config.args)
+        if collected is not None and self.sync:
+            node.config.testmon_data.sync_db_fs_tests(
+                retain=collected,
+                complete=not any("::" in arg for arg in node.config.args),
             )
 
 
@@ -563,18 +560,6 @@ def found_tests(outcome):
         for node in (report and report.passed and report.result) or ()
         if isinstance(node, pytest.Item)
     ]
-
-
-def narrowed(config):
-    """Whether pytest was asked for a part of the tests of the files it collects."""
-    option = config.option
-    return bool(
-        getattr(option, "keyword", None)
-        or getattr(option, "markexpr", None)
-        or getattr(option, "deselect", None)
-        or getattr(option, "lf", None)
-        or any("::" in arg for arg in config.args)
-    )
 
 
 def sort_items_by_duration(items, avg_durations) -> None:
@@ -671,6 +656,11 @@ class TestmonSelect:  # pylint: disable=too-many-instance-attributes
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, session, config, items):  # pylint: disable=unused-argument
+        if self.report_collected and not session.testsfailed:
+            # Check at collection, while failures can only be collection errors.
+            session.config.workeroutput["testmon_collected"] = [
+                name for names in self.collected.values() for name in names
+            ]
         expected = self.expected_files()
         if self.testmon_data is not None:
             self.testmon_data.mismatched_files = (
@@ -703,8 +693,6 @@ class TestmonSelect:  # pylint: disable=too-many-instance-attributes
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
-        if self.report_collected:
-            session.config.workeroutput["testmon_collected"] = self.collected
         if (
             self.deselected_tests or self.deselected_files or self._deselected
         ) and exitstatus == ExitCode.NO_TESTS_COLLECTED:

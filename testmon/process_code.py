@@ -129,18 +129,24 @@ def _next_lineno(nodes, i, end):
         return None
 
 
-def import_records(node):
-    """[(module, level, name, asname)] for one Import or ImportFrom node.
+def import_records(node, module_scope=True):
+    """Yield (module, level, imported name, exported name) in source order.
 
-    `import a.b` gives ("a.b", 0, None, None); `from .m import x as y` gives
-    ("m", 1, "x", "y"); `from m import *` gives ("m", 0, "*", None).
+    All imports count as dependencies. Only module-scope from-imports bind
+    names that can be imported from this module, including inside an if or try.
     """
     if isinstance(node, ast.Import):
-        return [(alias.name, 0, None, None) for alias in node.names]
-    return [
-        (node.module or "", node.level, alias.name, alias.asname)
-        for alias in node.names
-    ]
+        for alias in node.names:
+            yield alias.name, 0, None, None
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            exported = (alias.asname or alias.name) if module_scope else None
+            yield node.module or "", node.level, alias.name, exported
+    else:
+        module_scope = module_scope and not isinstance(node, (ast.ClassDef, *FUNCTIONS))
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, ast.expr):
+                yield from import_records(child, module_scope)
 
 
 # Functions that pytest finds in a module or class by their name: adding one changes what
@@ -221,7 +227,7 @@ class Module:
                     node.bases or node.keywords or not node.name.startswith("Test")
                 )
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                self.import_records.extend(import_records(node))
+                self.import_records.extend(import_records(node, module_scope=not scope))
             return self._dump_fields(node, end, scope, named)
         if isinstance(node, list):
             items = (

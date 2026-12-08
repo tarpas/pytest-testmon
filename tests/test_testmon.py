@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import platform
 
 import datetime
 from typing import Callable
@@ -35,7 +36,7 @@ from tests.lib4tests import GetTestmonDataPlugin, LocalRemote  # noqa: F401
 
 # use the fixture here
 
-from testmon.common import get_system_packages
+from testmon.common import drop_patch_version, get_system_packages
 
 pytest_plugins = ("pytester",)
 
@@ -183,6 +184,65 @@ class TestImportDependencies:
         )
         result = package.runpytest_inprocess("--testmon")
         result.assert_outcomes(failed=1)
+
+    def test_function_local_import_does_not_hide_reexport(self, local_remote):
+        local_remote.makepyfile(
+            provider="VALUE = 1",
+            other="VALUE = 10",
+            facade="""
+                from provider import VALUE
+                def unrelated():
+                    from other import VALUE
+                    return VALUE
+            """,
+            test_value="from facade import VALUE\ndef test_read(): assert VALUE == 1",
+        )
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+        changepyfile(local_remote.testdir, provider="VALUE = 222")
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize(
+        "old_suffix",
+        ["", ";fingerprint=1,imports=0"],
+        ids=["unversioned", "imports-off"],
+    )
+    def test_results_without_import_dependencies_are_not_reused(
+        self, local_remote, old_suffix
+    ):
+        test_file = "test_value.py"
+        local_remote.makepyfile(
+            provider="VALUE = 1",
+            test_value="from provider import VALUE\ndef test_read(): assert VALUE == 1",
+        )
+        # Both older formats could record a pass with only the test file.
+        proxy = local_remote.open_db() if local_remote.open_db else None
+        with TestmonData(str(local_remote.tmpdir), database=proxy) as old:
+            execution = old.db.initiate_execution(
+                "default",
+                drop_patch_version(get_system_packages()) + old_suffix,
+                platform.python_version(),
+                {},
+            )["exec_id"]
+            module = old.source_tree.get_file(test_file)
+            dependency = {
+                "filename": test_file,
+                "fsha": module.fs_fsha,
+                "mtime": module.mtime,
+                "method_checksums": create_fingerprint(module, {1, 2}),
+            }
+            old.db.insert_test_file_fps(
+                {
+                    test_file + "::test_read": {
+                        "deps": [dependency],
+                        "duration": 0.1,
+                        "failed": False,
+                    }
+                },
+                execution,
+            )
+            old.db.finish_execution(execution)
+        changepyfile(local_remote.testdir, provider="VALUE = 222")
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(failed=1)
 
     def test_function_body_of_imported_module(self, package):
         changepyfile(
@@ -2631,6 +2691,31 @@ class TestPytestCollectionPhase:
         )
         result = local_remote.runpytest_inprocess("--testmon", "-v")
         result.stdout.re_match_lines([".*(test_2 PASSED|PASSED test_a\\.py::test_2).*"])
+
+    def test_retry_after_partial_worker_collection(self, local_remote):
+        pytest.importorskip("xdist")
+        args = ("--testmon", "-n", "2")
+        local_remote.testdir.makeconftest("""
+            from pathlib import Path
+            def pytest_generate_tests(metafunc):
+                if metafunc.function.__name__ == "test_new" and Path("bad.flag").exists():
+                    raise ValueError("collection temporarily failed")
+        """)
+        original = "def test_good(): pass\nclass TestGroup:\n    pass\n"
+        local_remote.makepyfile(test_trial=original)
+        local_remote.runpytest_inprocess(*args).assert_outcomes(passed=1)
+        changepyfile(
+            local_remote.testdir,
+            test_trial=original + "    def test_new(self): assert False\n",
+        )
+        flag = local_remote.testdir.tmpdir / "bad.flag"
+        flag.ensure()
+        result = local_remote.runpytest_inprocess(*args)
+        result.stdout.fnmatch_lines(["*ValueError: collection temporarily failed*"])
+        flag.remove()
+        retry = local_remote.runpytest_inprocess(*args)
+        retry.stdout.fnmatch_lines(["FAILED test_trial.py::TestGroup::test_new*"])
+        assert retry.ret == pytest.ExitCode.TESTS_FAILED
 
 
 while_running_condition = Condition()

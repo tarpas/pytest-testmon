@@ -30,6 +30,7 @@ from testmon.common import (
     get_logger,
     get_system_packages,
     drop_patch_version,
+    FINGERPRINT_POLICY_SEPARATOR,
     git_current_head,
     git_heads,
 )
@@ -55,6 +56,9 @@ from testmon.stores import (  # pylint: disable=unused-import
     is_python_file,  # noqa: F401
     not_run_yet,  # noqa: F401
 )
+
+# Bump when results from an earlier collector can lack a required dependency.
+FINGERPRINT_VERSION = 1
 
 TEST_BATCH_SIZE = 250
 
@@ -338,8 +342,6 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         # others are those the plan expects (codec.names_digest).
         self.checked_files = {}
         self.mismatched_files = set()  # those of them where pytest collected others
-        # What the collection hands over is not all of a file (an xdist controller).
-        self.partly_collected = False
         self.explicit_files = set()  # the files pytest was started for
         self.unchanged_files = 0
         self.store = None  # answers `plan`
@@ -390,6 +392,11 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         if system_packages is None:
             system_packages = get_system_packages()
         system_packages = drop_patch_version(system_packages)
+        # Keep the existing key for results collected with import tracking.
+        # Old clients could omit import dependencies and used a different key.
+        system_packages += (
+            f"{FINGERPRINT_POLICY_SEPARATOR}{FINGERPRINT_VERSION},imports=1"
+        )
 
         if not python_version:
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -628,48 +635,26 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         from then on, and the forgotten tests would never run with the change that
         affected them.
         """
-        files, stable = {}, {}
+        files = {}
         for test_name in retain:
             files.setdefault(home_file(test_name), set()).add(test_name)
-        named = self.plan is None or self.plan.stable is not None
-        # testmon.net gets what was collected, nothing else: it keeps the list.
-        for test_name in (self.stable_test_names or ()) if named else ():
-            stable.setdefault(home_file(test_name), set()).add(test_name)
-        for file in files:
-            # An xdist worker deselects the stable tests: they are not among the collected.
-            files[file].update(stable.get(file, ()))
         collected = {
-            # From testmon.net the stable tests are not known by name. What an xdist
-            # worker is left with is then not all of a file: report_collected follows.
-            file: (
-                sorted(test_names),
-                complete and (named or not self.partly_collected),
-            )
-            for file, test_names in files.items()
+            file: (sorted(test_names), complete) for file, test_names in files.items()
         }
-        for file in self.plan.files if self.plan and named else ():
-            if file in files or file in self.skip_files:
-                continue
-            if file not in stable:
-                collected[file] = ([], True)
-            elif not os.path.exists(os.path.join(self.rootdir, file)):
-                collected[file] = (sorted(stable[file]), True)
+        if complete and self.plan and self.plan.stable is not None:
+            # Only a store with named results forgets tests from uncollected files.
+            stable = {}
+            for test_name in self.stable_test_names:
+                stable.setdefault(home_file(test_name), []).append(test_name)
+            for file in self.plan.files:
+                if file in files or file in self.skip_files:
+                    continue
+                if file not in stable:
+                    collected[file] = ([], True)
+                elif not os.path.exists(os.path.join(self.rootdir, file)):
+                    collected[file] = (sorted(stable[file]), True)
         if collected:
             self._report({"fact": "collected", "files": collected})
-
-    def report_collected(self, files, complete=True):
-        """All the tests of collected files, as an xdist worker found them: {test file:
-        names}. The controller hears only of the tests a worker is left with: not of
-        those testmon deselected, and not of those pytest was not started for."""
-        if files and self.plan is not None:
-            self._report(
-                {
-                    "fact": "collected",
-                    "files": {
-                        file: (sorted(names), complete) for file, names in files.items()
-                    },
-                }
-            )
 
     def determine_stable(self, explicit_files=()):
         """Ask which tests are affected; with testmon.net, any failure means .testmondata.

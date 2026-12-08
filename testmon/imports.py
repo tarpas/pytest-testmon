@@ -32,13 +32,13 @@ def imports_exports(records):
     """
     imports = []
     exports = {}
-    for module, level, name, asname in records:
+    for module, level, name, exported in records:
         record = (module, level, name)
         imports.append(record)
-        if name == STAR:
+        if exported == STAR:
             exports.setdefault(STAR, []).append(record)
-        elif name:
-            exports[asname or name] = record
+        elif exported:
+            exports[exported] = record
     return imports, exports
 
 
@@ -47,11 +47,7 @@ def parse_imports(source_code):
         tree = ast.parse(source_code)
     except (SyntaxError, ValueError):
         return [], {}
-    records = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            records.extend(import_records(node))
-    return imports_exports(records)
+    return imports_exports(import_records(tree))
 
 
 class ImportGraph:
