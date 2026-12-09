@@ -120,6 +120,7 @@ class TestConfigure:
 
         assert tm_conf.collect is collect
 
+
 class TestResolveApiKey:
     @pytest.mark.parametrize(
         "ini, env, expected",
