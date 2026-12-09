@@ -8,7 +8,8 @@ A question is the environment and the source tree. A fact is a dict with its kin
 
     run        "environment": (name, python version, packages), "metadata": {...}
     collected  "files": {test file: (names of the tests found in it, whether all of them)}
-    results    "tests": {test name: DepsNOutcomes}
+    results    "tests": {test name: DepsNOutcomes}, "dependency_sets": {digest: the
+               dependency records that the tests naming it in "dependency_set" share}
     finish     "duration", "select", and the counts of the savings line
     set        "name", "value": a project-wide value
 
@@ -106,6 +107,39 @@ def not_run_yet(test_names):
     }
 
 
+# A file whose known tests are all stable is not collected, so a test that a change added
+# to it would not be found. Where the tests are known by name (CallsStore), pytest's
+# collection of a file is therefore recorded like a test, `<file>::<collected>`, with one
+# fingerprint: the checksum of the whole file (Module.file_checksum). Any change of the
+# file's code affects the record, and the file is collected: in every environment, and
+# whichever run judged the change. testmon.net of protocol 2 keeps the list of tests of
+# each version of a file instead.
+COLLECTED = "::<collected>"
+
+
+def collected_record(filename):
+    return filename + COLLECTED
+
+
+def collected_file(test_name):
+    """The file, if the name is the record of its collection; else None."""
+    return test_name[: -len(COLLECTED)] if test_name.endswith(COLLECTED) else None
+
+
+def with_plain_dependencies(tests, dependency_sets):
+    """The results with the records of each test's dependency set among its own: for a
+    storage that does not keep sets."""
+    if not dependency_sets:
+        return tests
+    plain = {}
+    for name, outcome in tests.items():
+        plain[name] = outcome = dict(outcome)
+        digest = outcome.pop("dependency_set", None)
+        if digest:
+            outcome["deps"] = [*outcome["deps"], *dependency_sets[digest]]
+    return plain
+
+
 def collect_mhashes(source_tree, new_changed_file_data):
     files_mhashes = {}
     for filename in new_changed_file_data:
@@ -146,12 +180,16 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
     methods existed. A failed call raises what the database raises.
     """
 
-    def __init__(self, database, rootdir):
+    def __init__(self, database, rootdir, source_tree=None):
         self.database = database
         self.rootdir = rootdir
+        self.source_tree = source_tree  # for the checksum of a file that was collected
         self.exec_id = None
         self.packages_changed = False
         self.files_of_interest = []
+        self.keeps_dependency_sets = False
+        # The files whose version on disk was collected before; None until `plan` tells.
+        self.recorded = None
 
     def open(self, environment, metadata=None):
         """Open the execution (the environment of a local database); what the calls name."""
@@ -163,12 +201,15 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
             self.exec_id = result["exec_id"]
             self.packages_changed = result["packages_changed"]
             self.files_of_interest = result["filenames"]
+            # A testmon.net from before dependency sets gets plain dependencies.
+            self.keeps_dependency_sets = bool(result.get("dependency_sets"))
             if hasattr(self.database, "use"):
                 self.database.use(result)
         return self.exec_id
 
     def plan(self, question):
         database, tree = self.database, question.source_tree
+        self.source_tree = tree
         self.open(question.environment, question.metadata)
         files_fshas = {}
         for filename in self.files_of_interest:
@@ -205,7 +246,12 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
         states = {}
         # Everything the selection needs is read here, while a failure of testmon.net still
         # means falling back; a later, lenient read would return "no tests failed".
+        self.recorded = set()
         for name, outcome in database.all_test_executions(self.exec_id).items():
+            if collected_file(name) is not None:
+                if name not in affected:
+                    self.recorded.add(collected_file(name))
+                continue
             duration = outcome.get("duration") or 0
             if name in affected:
                 state = AFFECTED
@@ -221,6 +267,10 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
             else:
                 plan.tests[name] = (state, duration)
         plan.files = file_statuses(states)
+        for file, status in plan.files.items():
+            # Its code changed since it was collected: a test may have been added.
+            if status == SKIP and file not in self.recorded:
+                plan.files[file] = COLLECT
         plan.packages_changed = self.packages_changed
         plan.new_store = bool(getattr(database, "file_created", False))
         last_notice = database.fetch_attribute("last_survey_notification_date")
@@ -238,7 +288,7 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
             elif kind == "collected":
                 self._collected(fact["files"])
             elif kind == "results":
-                self.database.insert_test_file_fps(fact["tests"], self.exec_id)
+                self._results(fact["tests"], fact.get("dependency_sets") or {})
             elif kind == "finish":
                 self.database.finish_execution(
                     self.exec_id, fact.get("duration"), fact.get("select", True)
@@ -246,12 +296,25 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
             elif kind == "set":
                 self.database.write_attribute(fact["name"], fact["value"])
 
+    def _results(self, tests, dependency_sets):
+        if not dependency_sets:
+            self.database.insert_test_file_fps(tests, self.exec_id)
+        elif self.keeps_dependency_sets:
+            self.database.insert_test_file_fps(tests, self.exec_id, dependency_sets)
+        else:
+            self.database.insert_test_file_fps(
+                with_plain_dependencies(tests, dependency_sets), self.exec_id
+            )
+
     def _collected(self, files):
         """Record the tests that were found and are not known, so that they are affected
-        until they run. Where the list of a file is whole, forget its other tests."""
+        until they run. Where the list of a file is whole, forget its other tests, and
+        record that this version of the file was collected."""
         found = {name for names, _ in files.values() for name in names}
-        known = set(self.database.all_test_executions(self.exec_id))
-        records = not_run_yet(found - known)
+        stored = set(self.database.all_test_executions(self.exec_id))
+        collections = {name for name in stored if collected_file(name) is not None}
+        known = stored - collections
+        records = {**not_run_yet(found - known), **self._collections(files)}
         if records:
             self.database.insert_test_file_fps(records, self.exec_id)
         self.database.delete_test_executions(
@@ -259,9 +322,45 @@ class CallsStore:  # pylint: disable=too-many-instance-attributes
                 name
                 for name in known - found
                 if files.get(home_file(name), (None, False))[1]
+            ]
+            + [
+                name
+                for name in collections
+                if not os.path.exists(os.path.join(self.rootdir, collected_file(name)))
             ],
             self.exec_id,
         )
+
+    def _collections(self, files):
+        """The records of the files that were collected as a whole and have none of the
+        version on disk."""
+        records = {}
+        for file, (names, complete) in files.items():
+            if not (names and complete) or self.source_tree is None:
+                continue
+            if self.recorded is not None and file in self.recorded:
+                continue
+            # A file that is gone comes with the tests to keep: it was not collected.
+            if not os.path.exists(os.path.join(self.rootdir, file)):
+                continue
+            module = self.source_tree.get_file(file)
+            if not module or not module.blocks:  # a syntax error
+                continue
+            records[collected_record(file)] = {
+                "deps": [
+                    {
+                        "filename": file,
+                        "mtime": module.mtime,
+                        "fsha": module.fs_fsha,
+                        "method_checksums": [module.file_checksum],
+                    }
+                ],
+                "duration": 0.0,
+                "failed": False,
+            }
+            if self.recorded is not None:
+                self.recorded.add(file)
+        return records
 
     def saving_stats(self, select):
         return self.database.fetch_saving_stats(self.exec_id, select)
@@ -579,9 +678,12 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             }
             self.sender.put(codec.collected_fact(files, self._versions(files)))
         elif kind == "results":
+            # The messages have no dependency sets: the batch names each fingerprint once.
             tests = {
                 name: outcome
-                for name, outcome in fact["tests"].items()
+                for name, outcome in with_plain_dependencies(
+                    fact["tests"], fact.get("dependency_sets") or {}
+                ).items()
                 if codec.sendable(name)
                 and all(codec.sendable(dep["filename"]) for dep in outcome["deps"])
             }

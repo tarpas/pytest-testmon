@@ -10,9 +10,12 @@
                  fingerprints were computed for
     test         the outcome of a test and `deps`: the ids of its fingerprints, one for
                  each file it depends on
+    dependency_set  fingerprints that many tests share: of the modules a test imports
+                 without executing a line there (see testmon.imports). They follow from
+                 the files the test executed, so few distinct sets exist.
     metadata     counters and settings
 
-A test is affected by the changes when one of its fingerprints is stale. To judge a file
+A test is affected by the changes when one of its fingerprints, or one of its set, is stale. To judge a file
 is to compute `stale` for each of its fingerprints, by comparing it with the checksums of
 the blocks the file has now. A run judges the files whose version on disk is not file.fsha
 and stores the new version there, so a change is judged once: later runs only compare the
@@ -29,7 +32,7 @@ from contextlib import contextmanager
 from testmon.common import TestExecutions
 from testmon.process_code import CHECKUMS_ARRAY_TYPE
 
-DATA_VERSION = 17
+DATA_VERSION = 18
 
 DEPS_ARRAY_TYPE = "I"  # the fingerprint ids of a test, 32 bits each
 
@@ -76,8 +79,18 @@ SCHEMA = """
         failed BIT,
         forced BIT,
         deps BLOB,
+        dependency_set_id INTEGER,
         PRIMARY KEY (environment_id, file_id, name)
     ) WITHOUT ROWID;
+
+    -- `digest` identifies the content: the files, their versions and the checksums.
+    CREATE TABLE dependency_set (
+        id INTEGER PRIMARY KEY,
+        environment_id INTEGER NOT NULL REFERENCES environment(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL,
+        deps BLOB NOT NULL,  -- the ids of its fingerprints, as in test.deps
+        UNIQUE (environment_id, digest)
+    );
 """
 
 
@@ -245,18 +258,7 @@ class DB:  # pylint: disable=too-many-public-methods
                             )
                         )
 
-            affected = []
-            if stale:
-                for test_name, deps in con.execute(
-                    """
-                    SELECT f.path || t.name, t.deps
-                    FROM test t JOIN file f ON f.id = t.file_id
-                    WHERE t.environment_id = ? AND t.deps IS NOT NULL
-                    """,
-                    [exec_id],
-                ):
-                    if not stale.isdisjoint(blob_ints(deps, DEPS_ARRAY_TYPE)):
-                        affected.append(test_name)
+            affected = self._tests_with(con, exec_id, stale) if stale else []
             failing = []
             for test_name, failed, deps in con.execute(
                 """
@@ -272,6 +274,31 @@ class DB:  # pylint: disable=too-many-public-methods
                     failing.append(test_name)
 
         return {"affected": affected, "failing": failing}
+
+    @staticmethod
+    def _tests_with(con, exec_id, stale):
+        """The tests that have one of the `stale` fingerprints, themselves or in their set."""
+        stale_sets = {
+            set_id
+            for set_id, deps in con.execute(
+                "SELECT id, deps FROM dependency_set WHERE environment_id = ?",
+                [exec_id],
+            )
+            if not stale.isdisjoint(blob_ints(deps, DEPS_ARRAY_TYPE))
+        }
+        return [
+            test_name
+            for test_name, deps, set_id in con.execute(
+                """
+                SELECT f.path || t.name, t.deps, t.dependency_set_id
+                FROM test t JOIN file f ON f.id = t.file_id
+                WHERE t.environment_id = ? AND t.deps IS NOT NULL
+                """,
+                [exec_id],
+            )
+            if set_id in stale_sets
+            or not stale.isdisjoint(blob_ints(deps, DEPS_ARRAY_TYPE))
+        ]
 
     def _judge(self, con, exec_id, files_mhashes, files_fshas):
         """Compute fp.stale for the given files of the environment; return the ids of all
@@ -331,6 +358,18 @@ class DB:  # pylint: disable=too-many-public-methods
                     file_ids.add(file_id)  # not run yet: depends on its own file
                 else:
                     all_deps.append(deps)
+            all_deps.extend(
+                deps
+                for (deps,) in con.execute(
+                    """
+                    SELECT deps FROM dependency_set
+                    WHERE id IN (
+                        SELECT dependency_set_id FROM test WHERE environment_id = ?
+                    )
+                    """,
+                    [exec_id],
+                )
+            )
             fp_ids = set(blob_ints(b"".join(all_deps), DEPS_ARRAY_TYPE))
             file_ids.update(
                 file_id
@@ -367,48 +406,78 @@ class DB:  # pylint: disable=too-many-public-methods
     #
     # Results
     #
-    def insert_test_file_fps(self, tests_deps_n_outcomes: TestExecutions, exec_id=None):
-        """Store the result of each test, in place of the one it had."""
+    def insert_test_file_fps(
+        self, tests_deps_n_outcomes: TestExecutions, exec_id=None, dependency_sets=None
+    ):
+        """Store the result of each test, in place of the one it had.
+
+        dependency_sets: {digest: [dependency records]}; a test refers to one with
+        deps_n_outcomes["dependency_set"] = digest.
+        """
         assert exec_id
         with self._transaction() as con:
             files = {}  # filename: [id, fsha]
             fps = {}  # (file id, checksums): id
+            set_ids = {}  # digest: id
             rows = []
             for test_name, deps_n_outcomes in tests_deps_n_outcomes.items():
-                fp_ids = set()
-                for record in deps_n_outcomes["deps"]:
-                    fsha = record.get("fsha")
-                    if fsha is None:
-                        # Taken from no version of the file (the plugin records a test that
-                        # did not run yet like this): nothing to judge later.
-                        fp_ids = None
-                        break
-                    file = self._file(con, files, exec_id, record["filename"])
-                    self._recorded_at(con, file, fsha)
-                    key = (file[0], fingerprint_blob(record["method_checksums"]))
-                    if key not in fps:
-                        fps[key] = self._fp_id(con, *key, holds=file[1] == fsha)
-                    fp_ids.add(fps[key])
+                deps = self._deps(con, files, fps, exec_id, deps_n_outcomes["deps"])
+                digest = deps_n_outcomes.get("dependency_set")
+                if digest and digest not in set_ids:
+                    set_ids[digest] = self._dependency_set_id(
+                        con, files, fps, exec_id, digest, dependency_sets[digest]
+                    )
 
                 path, name = split_test_name(test_name)
-                failed = deps_n_outcomes.get("failed", None)
                 rows.append(
                     (
                         exec_id,
                         self._file(con, files, exec_id, path)[0],
                         name,
                         deps_n_outcomes.get("duration", None),
-                        1 if failed else 0,
+                        1 if deps_n_outcomes.get("failed") else 0,
                         deps_n_outcomes.get("forced", None),
-                        None
-                        if fp_ids is None
-                        else array(DEPS_ARRAY_TYPE, sorted(fp_ids)).tobytes(),
+                        deps,
+                        set_ids.get(digest),
                     )
                 )
             con.executemany(
-                "INSERT OR REPLACE INTO test VALUES (?, ?, ?, ?, ?, ?, ?)", rows
+                "INSERT OR REPLACE INTO test VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows
             )
             self._mark_unused_possible(con)
+
+    def _deps(self, con, files, fps, exec_id, records):
+        """The ids of the fingerprints in `records`, created if new, as test.deps has them."""
+        fp_ids = set()
+        for record in records:
+            fsha = record.get("fsha")
+            if fsha is None:
+                # Taken from no version of the file (the plugin records a test that
+                # did not run yet like this): nothing to judge later.
+                return None
+            file = self._file(con, files, exec_id, record["filename"])
+            self._recorded_at(con, file, fsha)
+            key = (file[0], fingerprint_blob(record["method_checksums"]))
+            if key not in fps:
+                fps[key] = self._fp_id(con, *key, holds=file[1] == fsha)
+            fp_ids.add(fps[key])
+        return array(DEPS_ARRAY_TYPE, sorted(fp_ids)).tobytes()
+
+    def _dependency_set_id(self, con, files, fps, exec_id, digest, records):
+        """The id of the set, created if new."""
+        # Also for a set that exists: its fingerprints were taken from the versions on
+        # disk, which the files have to know (see _recorded_at).
+        deps = self._deps(con, files, fps, exec_id, records)
+        row = con.execute(
+            "SELECT id FROM dependency_set WHERE environment_id = ? AND digest = ?",
+            [exec_id, digest],
+        ).fetchone()
+        if row:
+            return row[0]
+        return con.execute(
+            "INSERT INTO dependency_set (environment_id, digest, deps) VALUES (?, ?, ?)",
+            [exec_id, digest, deps],
+        ).lastrowid
 
     @staticmethod
     def _file(con, files, exec_id, filename):
@@ -512,15 +581,27 @@ class DB:  # pylint: disable=too-many-public-methods
 
     @staticmethod
     def _delete_unused(con):
-        """Delete the fingerprints that no test has, and the files that nothing refers to."""
+        """Delete the sets and the fingerprints that no test has, and the files that
+        nothing refers to."""
         cursor = con.cursor()
         cursor.row_factory = (
             None  # plain tuples: all tests and fingerprints are read here
         )
+        cursor.execute(
+            """
+            DELETE FROM dependency_set
+            WHERE id NOT IN (
+                SELECT dependency_set_id FROM test WHERE dependency_set_id IS NOT NULL
+            )
+            """
+        )
         all_deps = [
             deps
             for (deps,) in cursor.execute(
-                "SELECT deps FROM test WHERE deps IS NOT NULL"
+                """
+                SELECT deps FROM test WHERE deps IS NOT NULL
+                UNION ALL SELECT deps FROM dependency_set
+                """
             )
         ]
         used = set(blob_ints(b"".join(all_deps), DEPS_ARRAY_TYPE))
@@ -541,7 +622,8 @@ class DB:  # pylint: disable=too-many-public-methods
     #
     def fetch_current_run_stats(self, exec_id):
         # forced: NULL for a test that did not run, 1 for one that ran although it was not
-        # affected. Both count as saved (or as what could be saved).
+        # affected. Both count as saved (or as what could be saved). The record that pytest
+        # collected a file (COLLECTED in testmon_core) is no test.
         run_all_tests, run_all_time, run_saved_tests, run_saved_time = self.con.execute(
             """
             SELECT
@@ -550,7 +632,7 @@ class DB:  # pylint: disable=too-many-public-methods
                 count(CASE WHEN forced IS NOT 0 THEN 1 END),
                 sum(CASE WHEN forced IS NOT 0 THEN duration END)
             FROM test
-            WHERE environment_id = ?
+            WHERE environment_id = ? AND name != '::<collected>'
             """,
             (exec_id,),
         ).fetchone()
@@ -738,4 +820,6 @@ class DB:  # pylint: disable=too-many-public-methods
             "exec_id": exec_id,
             "filenames": self.all_filenames(exec_id),
             "packages_changed": packages_changed,
+            # insert_test_file_fps accepts dependency_sets
+            "dependency_sets": True,
         }

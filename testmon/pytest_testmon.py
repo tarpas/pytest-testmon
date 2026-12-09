@@ -23,6 +23,7 @@ from testmon.testmon_core import (
     eval_environment,
     TestmonData,
     home_file,
+    own_line,
     TestmonException,
     get_test_execution_class_name,
     get_test_execution_module_name,
@@ -275,6 +276,12 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                     str(config.rootpath),
                     testmon_labels=testmon_options(config),
                     cov_plugin=cov_plugin,
+                    # A worker doesn't compute fingerprints, so it has no parse to share.
+                    source_tree=(
+                        None
+                        if get_running_as(config) == "worker"
+                        else config.testmon_data.source_tree
+                    ),
                 ),
                 config.testmon_data,
                 running_as=get_running_as(config),
@@ -428,7 +435,11 @@ class TestmonCollect:
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
-        self.testmon.start_testmon(item.nodeid, nextitem.nodeid if nextitem else None)
+        self.testmon.start_testmon(
+            item.nodeid,
+            nextitem.nodeid if nextitem else None,
+            own_line(item, str(item.config.rootpath)),
+        )
         result = yield
         if result.excinfo and issubclass(result.excinfo[0], BaseException):
             self.testmon.discard_current()
@@ -440,6 +451,7 @@ class TestmonCollect:
         if call.when == "teardown":
             report = result.get_result()
             report.nodes_files_lines = self.testmon.get_batch_coverage_data()
+            report.nodes_imports = self.testmon.nodes_imports(report.nodes_files_lines)
             result.force_result(
                 report
             )  # under xdist, report is serialized on the worker and sent to the controller
@@ -453,7 +465,9 @@ class TestmonCollect:
         if report.when == "teardown" and hasattr(report, "nodes_files_lines"):
             if report.nodes_files_lines:
                 test_executions_fingerprints = self.testmon_data.get_tests_fingerprints(
-                    report.nodes_files_lines, self.reports
+                    report.nodes_files_lines,
+                    self.reports,
+                    getattr(report, "nodes_imports", None),
                 )
                 self.testmon_data.save_test_execution_file_fps(
                     test_executions_fingerprints
@@ -464,7 +478,9 @@ class TestmonCollect:
             nodes_files_lines = self.testmon.get_batch_coverage_data()
 
             test_executions_fingerprints = self.testmon_data.get_tests_fingerprints(
-                nodes_files_lines, self.reports
+                nodes_files_lines,
+                self.reports,
+                self.testmon.nodes_imports(nodes_files_lines),
             )
             self.testmon_data.save_test_execution_file_fps(test_executions_fingerprints)
             self.testmon.close()

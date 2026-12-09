@@ -1,6 +1,8 @@
+import dis
 import fnmatch
 import gzip
 import hashlib
+import inspect
 import os
 import random
 import sys
@@ -35,8 +37,10 @@ from testmon.common import (
 from testmon.process_code import (
     create_fingerprint,
     get_source_sha,
+    root_fingerprint,
     Module,
 )
+from testmon.imports import ImportGraph
 
 from testmon.common import DepsNOutcomes, TestExecutions
 from testmon.codec import FAILED, RUN_ALL, SKIP
@@ -62,6 +66,26 @@ logger = get_logger(__name__)
 
 def get_data_file_path():
     return os.environ.get("TESTMON_DATAFILE", DB_FILENAME)
+
+
+def own_line(item, rootdir):
+    """(file, line) in the body of the test's own function, or None.
+
+    A test depends on its function's block also when the body does not run (a skip
+    marker). The function is found from the item, not from the node id: it may be defined
+    in a base class, also in another file.
+    """
+    try:
+        function = item.obj
+        function = inspect.unwrap(getattr(function, "__func__", function))
+        code = function.__code__
+    except Exception:  # pylint: disable=broad-except
+        return None  # not a Python function: a doctest, an item of a plugin
+    lines = [line for _, line in dis.findlinestarts(code) if line]
+    filename = cached_relpath(code.co_filename, rootdir)
+    if not lines or filename.startswith("../") or not is_python_file(filename):
+        return None
+    return filename, max(lines)
 
 
 class TestmonException(Exception):
@@ -328,6 +352,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         self._opened = False  # the receivers have the `run` fact
         self._executed = [0, 0.0]  # tests that had to run, and their seconds
         self._settings = {}
+        self.dependency_sets = {}  # digest -> dependency records
+        self._imports_digest = {}  # imported files -> digest
 
     @classmethod
     def for_local_run(  # pylint: disable=too-many-arguments
@@ -409,12 +435,12 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             if mirror:
                 self.receivers.append(self._local_store())
         else:
-            self.store = CallsStore(self.db, self.rootdir)
+            self.store = CallsStore(self.db, self.rootdir, self.source_tree)
             self.receivers = [self.store]
             self._opened_store(self.store)
 
     def _local_store(self):
-        local = CallsStore(db.DB(self._data_file()), self.rootdir)
+        local = CallsStore(db.DB(self._data_file()), self.rootdir, self.source_tree)
         local.open(self._environment)
         return local
 
@@ -523,8 +549,11 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             and test_name not in self.plan.tests
         )
 
-    def get_tests_fingerprints(self, nodes_files_lines, reports) -> TestExecutions:
+    def get_tests_fingerprints(
+        self, nodes_files_lines, reports, nodes_imports=None
+    ) -> TestExecutions:
         test_executions_fingerprints = {}
+        nodes_imports = nodes_imports or {}
         for context in nodes_files_lines:
             deps_n_outcomes: DepsNOutcomes = {"deps": []}
 
@@ -540,11 +569,50 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                             "method_checksums": fingerprint,
                         }
                     )
+            dependency_set = self.dependency_set(nodes_imports.get(context, ()))
+            if dependency_set:
+                deps_n_outcomes["dependency_set"] = dependency_set
 
             deps_n_outcomes.update(process_result(reports[context]))
             deps_n_outcomes["forced"] = self.is_stable(context)
             test_executions_fingerprints[context] = deps_n_outcomes
         return test_executions_fingerprints
+
+    def dependency_set(self, imported_files):
+        """Digest of the dependency set for the modules a test imported without
+        executing a line there (see testmon.imports): the test depends on their
+        module-level code. Tests that executed the same files share the set, so
+        it is built once and stored once; None if there is nothing to depend on.
+        """
+        imported_files = tuple(imported_files)
+        if imported_files not in self._imports_digest:
+            records = []
+            for filename in imported_files:
+                module = self.source_tree.get_file(filename)
+                fingerprint = root_fingerprint(module) if module else None
+                if fingerprint:
+                    records.append(
+                        {
+                            "filename": filename,
+                            "mtime": module.mtime,
+                            "fsha": module.fs_fsha,
+                            "method_checksums": fingerprint,
+                        }
+                    )
+            digest = None
+            if records:
+                digest = hashlib.blake2b(
+                    repr(
+                        [
+                            (r["filename"], r["fsha"], r["method_checksums"])
+                            for r in records
+                        ]
+                    ).encode(),
+                    digest_size=16,
+                ).hexdigest()
+                self.dependency_sets[digest] = records
+            self._imports_digest[imported_files] = digest
+        return self._imports_digest[imported_files]
 
     def sync_db_fs_tests(self, retain, complete=True):
         """After collection: tell the stores which tests the collected files have.
@@ -632,7 +700,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         except NotSupported:
             # The server does not have protocol 2: the calls every release made.
             self.store.abandon()
-            self.store = self.receivers[0] = CallsStore(self.db, self.rootdir)
+            self.store = self.receivers[0] = CallsStore(
+                self.db, self.rootdir, self.source_tree
+            )
             self._opened_store(self.store)
             return self.store.plan(self._question())
 
@@ -737,7 +807,21 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             if "duration" in outcome and not outcome.get("forced"):
                 self._executed[0] += 1
                 self._executed[1] += outcome.get("duration") or 0
-        self._report({"fact": "results", "tests": test_executions_fingerprints})
+        digests = {
+            outcome["dependency_set"]
+            for outcome in test_executions_fingerprints.values()
+            if outcome.get("dependency_set")
+        }
+        self._report(
+            {
+                "fact": "results",
+                "tests": test_executions_fingerprints,
+                # The sets the tests name in "dependency_set": {digest: records}.
+                "dependency_sets": {
+                    digest: self.dependency_sets[digest] for digest in digests
+                },
+            }
+        )
 
     def finish_execution(self, duration, select):
         saved_time, all_time, saved_tests, all_tests = self._run_stats()
@@ -825,7 +909,11 @@ class TestmonCollector:
     coverage_stack: [Coverage] = []
 
     def __init__(
-        self, rootdir, testmon_labels=None, cov_plugin=None
+        self,
+        rootdir,
+        testmon_labels=None,
+        cov_plugin=None,
+        source_tree=None,
     ):  # TODO remove cov_plugin
         try:
             from testmon.testmon_core import (  # pylint: disable=import-outside-toplevel
@@ -838,6 +926,7 @@ class TestmonCollector:
         if testmon_labels is None:
             testmon_labels = {"singleprocess"}
         self.rootdir = rootdir
+        self.import_graph = ImportGraph(rootdir, source_tree)
         self.testmon_labels = testmon_labels
         self.cov: Coverage = None
         self.sub_cov_file = None
@@ -845,6 +934,7 @@ class TestmonCollector:
         self._test_name = None
         self._next_test_name = None
         self.batched_test_names = set()
+        self._own_lines = {}
         self.check_stack = []
         self.is_started = False
         self._interrupted_at = None
@@ -938,8 +1028,11 @@ class TestmonCollector:
 
         self.start_cov()
 
-    def start_testmon(self, test_name, next_test_name=None):
+    def start_testmon(self, test_name, next_test_name=None, own=None):
+        """own: (file, line) in the body of the test's function, see own_line."""
         self._next_test_name = next_test_name
+        if own:
+            self._own_lines[test_name] = own
 
         self.batched_test_names.add(test_name)
         if self.cov is None:
@@ -982,6 +1075,9 @@ class TestmonCollector:
             self.cov.start()
             self.batched_test_names = set()
         return nodes_files_lines
+
+    def nodes_imports(self, nodes_files_lines):
+        return self.import_graph.nodes_imports(nodes_files_lines)
 
     def forward_lines(self, lines_data):
         """Give every coverage this one took over from the lines of the files it measures."""
@@ -1039,6 +1135,9 @@ class TestmonCollector:
         for test_name in self.batched_test_names:
             if home_file(test_name) not in nodes_files_lines.setdefault(test_name, {}):
                 nodes_files_lines[test_name].setdefault(home_file(test_name), {1})
+            own = self._own_lines.pop(test_name, None)
+            if own:
+                nodes_files_lines[test_name].setdefault(own[0], set()).add(own[1])
         return nodes_files_lines, files_lines
 
     def close(self):

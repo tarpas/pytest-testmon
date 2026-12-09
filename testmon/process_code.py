@@ -1,4 +1,5 @@
 import ast
+import os
 import textwrap
 import zlib
 from functools import lru_cache
@@ -110,13 +111,63 @@ def bytes_to_string_and_fsha(byte_stream: bytes) -> Union[str, bytes]:
     return byte_string, hsh.hexdigest()
 
 
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _first_lineno(node):
+    """Where a statement starts: at its first decorator, if it has any."""
+    decorators = getattr(node, "decorator_list", None)
+    return decorators[0].lineno if decorators else node.lineno
+
+
 def _next_lineno(nodes, i, end):
     try:
-        return nodes[i + 1].lineno - 1
+        return _first_lineno(nodes[i + 1]) - 1
     except IndexError:
         return end
     except AttributeError:
         return None
+
+
+def import_records(node):
+    """[(module, level, name, asname)] for one Import or ImportFrom node.
+
+    `import a.b` gives ("a.b", 0, None, None); `from .m import x as y` gives
+    ("m", 1, "x", "y"); `from m import *` gives ("m", 0, "*", None).
+    """
+    if isinstance(node, ast.Import):
+        return [(alias.name, 0, None, None) for alias in node.names]
+    return [
+        (node.module or "", node.level, alias.name, alias.asname)
+        for alias in node.names
+    ]
+
+
+# Functions that pytest finds in a module or class by their name: adding one changes what
+# the tests next to it do, although none of them executed it before.
+PYTEST_NAMES = frozenset(
+    {
+        "setup_module",
+        "teardown_module",
+        "setup_function",
+        "teardown_function",
+        "setup_class",
+        "teardown_class",
+        "setup_method",
+        "teardown_method",
+        "setUpModule",
+        "tearDownModule",
+    }
+)
+
+
+def _is_fixture(node):
+    """Decorated with pytest.fixture, or with anything else called `fixture`."""
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if getattr(target, "attr", getattr(target, "id", None)) == "fixture":
+            return True
+    return False
 
 
 class Module:
@@ -133,7 +184,10 @@ class Module:
         self.rootdir = rootdir
         self._blocks = None
         self._blocks_by_line = None
-        self.counter = 0
+        self._same_name = {}
+        # pytest finds the hooks and fixtures of a conftest.py by their names.
+        self._names_stay = os.path.basename(filename or "") == "conftest.py"
+        self.import_records = []
         self.mtime = mtime
         self._source_code = (
             None if source_code is None else textwrap.dedent(source_code)
@@ -143,65 +197,110 @@ class Module:
         )
         self.ext = ext
 
-    def dump_and_block(self, node, end, name="unknown", into_block=False):
-        """Frame of this method is taken from ast.dump
-        Objective is to return a representation of python source code where
-        all of the bodies of functions are replaced with 'transformed_into_block'
-        string. The rest of the syntax tree is represented in the same way as
-        in ast.dump(tree, annotate_fields=False). Of course the bodies of functions
-        are not completely thrown away, they are transformed into Block() objects
-        and appended to self.blocks. More can be probably understood from
-        (at the time rather messy) test_process_code.py examples.
-        """
+    def dump_and_block(self, node, end, scope="", named=False):
+        """The code as ast.dump(node, annotate_fields=False) shows it, minus functions.
 
+        A function becomes a Block of its own, appended to self._blocks: its decorators,
+        signature and body, the functions nested in it cut out again. The code around
+        keeps nothing of it: a function can be added or removed without a change there,
+        so only the tests that ran the function are affected. Where the mere name has
+        an effect, "def name" stays (see _name_stays). `scope` is the dotted path of the
+        enclosing classes and functions, `named` says that their methods are named,
+        `end` is the last line the node can own. More can be understood from the
+        examples in test_process_code.py.
+        """
+        if isinstance(node, FUNCTIONS):
+            return self._function_block(node, end, scope, named)
         if isinstance(node, ast.AST):
-            class_name = node.__class__.__name__
-            fields = []
-            for field_name, field_value in ast.iter_fields(node):
-                transform_into_block = (
-                    class_name in ("AsyncFunctionDef", "FunctionDef", "Module")
-                ) and field_name == "body"
-                fields.append(
-                    (
-                        field_name,
-                        self.dump_and_block(
-                            field_value,
-                            end,
-                            name=getattr(node, "name", "unknown"),
-                            into_block=transform_into_block,
-                        ),
-                    )
+            if isinstance(node, ast.ClassDef):
+                scope = f"{scope}{node.name}."
+                # A method can override an inherited one, or be inherited: by a class
+                # of another file, which no fingerprint of this one shows. Only the
+                # methods of a test class without bases are left to pytest to find.
+                named = bool(
+                    node.bases or node.keywords or not node.name.startswith("Test")
                 )
-            return f"{class_name}({', '.join((field_value for field_name, field_value in fields))})"
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.import_records.extend(import_records(node))
+            return self._dump_fields(node, end, scope, named)
         if isinstance(node, list):
-            representations = []
-            for i, item in enumerate(node):
-                representations.append(
-                    self.dump_and_block(item, _next_lineno(node, i, end))
-                )
-            if into_block and node:
-                # Use last child's end_lineno only if end is not available (None)
-                if end is None:
-                    last_child = node[-1]
-                    block_end = getattr(last_child, "end_lineno", None)
-                else:
-                    block_end = end
-                self._blocks.append(
-                    Block(
-                        node[0].lineno,
-                        block_end,
-                        code=str(self.counter) + ":" + ", ".join(representations),
-                        name=name,
-                    )
-                )
-                self.counter += 1
-                return "transformed_into_block"
-            return ", ".join(representations)
+            items = (
+                self.dump_and_block(item, _next_lineno(node, i, end), scope, named)
+                for i, item in enumerate(node)
+            )
+            return ", ".join(filter(None, items))  # a function may leave nothing
         return repr(node)
+
+    def _dump_fields(self, node, end, scope, named=False):
+        fields = (
+            self.dump_and_block(value, end, scope, named)
+            for _, value in ast.iter_fields(node)
+        )
+        return f"{node.__class__.__name__}({', '.join(fields)})"
+
+    def _left_in_scope(self, node, named):
+        """What the enclosing code keeps of a function: nothing, unless the function is
+        found by its name, without a line of code that names it. Then "def name": a
+        method (see `named`), a special method, a setup function or hook of pytest,
+        anything in a conftest.py. A fixture also keeps its decorators there, because
+        `autouse` or `scope` change the tests that do not request it."""
+        name = node.name
+        if _is_fixture(node):
+            decorators = ", ".join(
+                ast.dump(decorator, annotate_fields=False)
+                for decorator in node.decorator_list
+            )
+            return f"def {name} {decorators}"
+        if (
+            named
+            or self._names_stay
+            or (name.startswith("__") and name.endswith("__"))
+            or name in PYTEST_NAMES
+            or name.startswith("pytest_")
+        ):
+            return f"def {name}"
+        return ""
+
+    def _function_block(self, node, end, scope, named):
+        """Cut the function out; its lines are those of its body only.
+
+        The decorators and the signature run when the enclosing code does, so their
+        lines stay with it: a test that only imports the module does not get every
+        function.
+        """
+        name = scope + node.name
+        # Told apart by name, not by position: a function added above changes nothing
+        # here. The count separates identical functions of the same name, e.g. in the
+        # two branches of an `if`: a change of one must not hide behind the other.
+        count = self._same_name[name] = self._same_name.get(name, 0) + 1
+        code = self._dump_fields(node, end, f"{name}.")
+        if end is None:  # not known from the statement that follows
+            end = node.body[-1].end_lineno
+        self._blocks.append(
+            Block(_first_lineno(node.body[0]), end, f"{name}#{count}:{code}", name)
+        )
+        return self._left_in_scope(node, named)
+
+    def _module_block(self, tree, end):
+        code = self.dump_and_block(tree.body, end)
+        if tree.body:
+            self._blocks.append(
+                Block(_first_lineno(tree.body[0]), end, code, "<module>")
+            )
 
     @property
     def checksums(self):
-        return methods_to_checksums([block.checksum for block in self.blocks])
+        """Of each block, and one of the whole file (file_checksum)."""
+        checksums = methods_to_checksums([block.checksum for block in self.blocks])
+        return checksums + [self.file_checksum] if checksums else checksums
+
+    @property
+    def file_checksum(self):
+        """Changes with any block, also when one is only added: no test's fingerprint
+        has it, except the record that pytest collected this version of the file."""
+        return methods_to_checksums(
+            ["file:" + ",".join(str(block.crc) for block in self.blocks)]
+        )[0]
 
     @property
     def blocks(self):
@@ -211,7 +310,7 @@ class Module:
             if self.ext == "py":
                 try:
                     tree = ast.parse(self.source_code, filename="<unknown>")
-                    self.dump_and_block(tree, len(lines), name="<module>")
+                    self._module_block(tree, len(lines))
                 except SyntaxError:
                     # We can continue without blocks because no tests depending on this file will ever get executed,
                     # so no node depending on this checksum and mtime will ever be written to db.
@@ -252,7 +351,7 @@ class Module:
 
     @property
     def method_checksums(self):
-        return methods_to_checksums([block.checksum for block in self.blocks])
+        return self.checksums
 
 
 def read_bytes(filename) -> Optional[bytes]:
@@ -338,6 +437,14 @@ def match_fingerprint(module: Module, fingerprint):
     if set(fingerprint) - set(module.checksums):
         return False
     return True
+
+
+def root_fingerprint(module) -> [int]:
+    """Checksum of the module-level code: all that is outside of the functions."""
+    if module.ext != "py" or not module.blocks:
+        return []
+    # The block of the module body is appended last.
+    return [module.blocks[-1].crc]
 
 
 def create_fingerprint_source(source_code, lines, ext="py"):

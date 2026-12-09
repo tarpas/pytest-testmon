@@ -1,4 +1,5 @@
 #  -- coding:utf8 --
+import textwrap
 from pathlib import Path
 from subprocess import run
 
@@ -198,10 +199,6 @@ class TestCreateAndMatchFingerprintRoundtrip:
         )
 
     def test_method_name_unexecuted(self):
-        # TODO introduce a different level of "change" because
-        # a change in definition of method which hasn't been executed
-        # is much less relevant then other changes. match_fingerprint should
-        # return a ratio of match not just True/False
         fingerprint = create_fingerprint_source(
             """\
             def test_1(): # <
@@ -211,17 +208,14 @@ class TestCreateAndMatchFingerprintRoundtrip:
             """,
             {1, 2, 3},
         )
-        assert (
-            match_fingerprint_source(
-                """\
-                                                            def test_1():
-                                                                print(1)
-                                                            def test_changed():
-                                                                print(2)
-                                                    """,
-                fingerprint,
-            )
-            is False
+        assert match_fingerprint_source(
+            """\
+            def test_1():
+                print(1)
+            def test_changed():
+                print(2)
+            """,
+            fingerprint,
         )
 
     def test_doctest_same(self):
@@ -399,6 +393,188 @@ class TestReadSrc:
         source, fsha = get_source_sha(testdir.tmpdir.strpath, "print1250r.py")
         assert fsha == "e352deab2c4ee837f17e62ce1eadfeb898e76747"
         assert source is not None
+
+
+def changed_blocks(before, after):
+    """The names of the blocks of `before` that `after` no longer has."""
+    remaining = set(Module(after).checksums)
+    return sorted(
+        block.name for block in Module(before).blocks if block.crc not in remaining
+    )
+
+
+class TestFunctionBlocks:
+    """A function's block is its decorators, signature and body; the code around keeps
+    nothing of it, or its name where the name alone has an effect."""
+
+    SOURCE = """\
+        import functools
+
+        def one(a=1):
+            return a
+
+        @functools.lru_cache(maxsize=1)
+        def two(b: int) -> int:
+            return b
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, changed",
+        [
+            ("a=1", "a=2", ["one"]),
+            ("return a", "return a + 1", ["one"]),
+            ("maxsize=1", "maxsize=2", ["two"]),
+            ("@functools.lru_cache(maxsize=1)\n", "", ["two"]),
+            ("b: int", "b: float", ["two"]),
+            ("-> int", "-> float", ["two"]),
+            ("def two", "async def two", ["two"]),
+            ("import functools", "import functools, os", ["<module>"]),
+            ("def one", "def uno", ["one"]),
+            ("def one", "def added():\n    pass\n\ndef one", []),
+            ("def one(a=1):\n    return a\n\n", "", ["one"]),
+        ],
+    )
+    def test_what_a_change_touches(self, old, new, changed):
+        source = textwrap.dedent(self.SOURCE)
+        assert old in source
+        assert changed_blocks(source, source.replace(old, new)) == changed
+
+    @pytest.mark.parametrize(
+        "source, filename, stays",
+        [
+            ("def one():\n    pass\n", "lib.py", False),
+            ("def pytest_runtest_setup():\n    pass\n", "tests/conftest.py", True),
+            ("class A:\n    def one(self):\n        pass\n", "lib.py", True),
+            ("class TestA:\n    def test_one(self):\n        pass\n", "t.py", False),
+            ("class TestA(B):\n    def test_one(self):\n        pass\n", "t.py", True),
+            (
+                "class A(metaclass=M):\n    def one(self):\n        pass\n",
+                "lib.py",
+                True,
+            ),
+            ("class A:\n    def __eq__(self, other):\n        pass\n", "lib.py", True),
+            ("def __getattr__(name):\n    pass\n", "lib.py", True),
+            (
+                "class A(B):\n    def one(self):\n        def inner():\n"
+                "            pass\n        return inner\n",
+                "lib.py",
+                True,
+            ),
+        ],
+    )
+    def test_where_the_name_stays(self, source, filename, stays):
+        """A method, unless of a test class without bases; a special method; a hook or
+        a fixture of a conftest.py."""
+        *functions, around = Module(source, filename=filename).blocks
+        assert ("def " in around.code) == stays
+        assert "def inner" not in "".join(block.code for block in [*functions, around])
+
+    def test_same_function_in_two_classes(self):
+        module = Module(
+            """\
+            class A:
+                def run(self):
+                    pass
+
+            class B:
+                def run(self):
+                    pass
+            """
+        )
+        assert [block.name for block in module.blocks] == ["A.run", "B.run", "<module>"]
+        assert len({block.crc for block in module.blocks}) == 3
+
+    def test_same_function_twice(self):
+        source = """\
+            if True:
+                def run():
+                    return 1
+            else:
+                def run():
+                    return 1
+            """
+        assert len({block.crc for block in Module(source).blocks}) == 3
+        fingerprint = create_fingerprint_source(source, {1, 2, 3})
+        changed_first = source.replace("return 1", "return 2", 1)
+        assert not match_fingerprint_source(changed_first, fingerprint)
+
+    def test_nested_function_is_its_own_block(self):
+        source = """\
+            def outer():
+                def inner(a=1):
+                    return a
+                return inner
+            """
+        assert changed_blocks(source, source.replace("a=1", "a=2")) == ["outer.inner"]
+
+    def test_decorator_line_is_outside_of_the_function_above(self):
+        module = Module(
+            """\
+            def one():
+                return 1
+
+            @decorator
+            def two():
+                return 2
+            """
+        )
+        assert sorted((block.start, block.end) for block in module.blocks) == [
+            (1, 6),
+            (2, 3),
+            (6, 6),
+        ]
+
+    def test_decorated_first_statement_is_in_the_module_block(self):
+        fingerprint = create_fingerprint_source(
+            """\
+            @decorator
+            def one():
+                return 1
+            """,
+            {1},
+        )
+        assert len(fingerprint) == 1
+
+    @pytest.mark.parametrize(
+        "added, stays",
+        [
+            ("def helper():\n    pass\n", False),
+            ("def setup_function():\n    pass\n", True),
+            ("def setUpModule():\n    pass\n", True),
+            ("def pytest_generate_tests(metafunc):\n    pass\n", True),
+            ("@pytest.fixture\ndef value():\n    return 1\n", True),
+            ("@fixture(scope='module')\ndef value():\n    return 1\n", True),
+        ],
+    )
+    def test_name_stays_where_pytest_looks_it_up(self, added, stays):
+        source = "import pytest\n\ndef test_one():\n    pass\n"
+        changed = changed_blocks(source, source + "\n" + added)
+        assert ("<module>" in changed) == stays
+
+    def test_fixture_keeps_its_decorators_around_it(self):
+        source = textwrap.dedent(
+            """\
+            import pytest
+
+            @pytest.fixture
+            def value():
+                return 1
+            """
+        )
+        changed = changed_blocks(
+            source, source.replace("@pytest.fixture", "@pytest.fixture(autouse=True)")
+        )
+        assert changed == ["<module>", "value"]
+
+    def test_file_checksum_changes_with_an_added_function(self):
+        source = "def test_one():\n    pass\n"
+        module = Module(source)
+        assert module.checksums[-1] == module.file_checksum
+        assert (
+            module.file_checksum
+            not in Module(source + "\ndef test_two():\n    pass\n").checksums
+        )
+        assert module.file_checksum in Module(source + "\n# a comment\n").checksums
 
 
 class TestCodeToBlocks:

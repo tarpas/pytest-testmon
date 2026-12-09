@@ -108,11 +108,6 @@ class TestCoreTestmon:
 
 
 class TestFundamental:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="consts.py runs at import time during collection, not inside test_add, "
-        "so it is not recorded as a dependency and the change is missed",
-    )
     def test_changed_constants_module(self, testdir):
         testdir.makepyfile(
             consts="""
@@ -135,6 +130,135 @@ class TestFundamental:
         )
         result = testdir.runpytest_inprocess("--testmon")
         result.reprec.assertoutcome(failed=1)
+
+
+PKG_TYPES = """
+    from typing import NamedTuple
+
+    class Entry(NamedTuple):
+        identifier: int
+"""
+
+
+class TestImportDependencies:
+    """A test depends on the module-level code of the modules imported by the
+    files it executed, also when it executes no line there."""
+
+    @pytest.fixture
+    def package(self, local_remote):
+        local_remote.makepyfile(
+            **{
+                "pkg/__init__": """
+                    from .types import Entry
+                    from .other import LIMIT
+                """,
+                "pkg/types": PKG_TYPES,
+                "pkg/other": """
+                    LIMIT = 1
+
+                    def helper():
+                        return 1
+                """,
+                "pkg/callbacks": """
+                    from pkg import Entry
+
+                    def make():
+                        return Entry(1)
+                """,
+                "test_a": """
+                    from pkg.callbacks import make
+
+                    def test_entry():
+                        assert make() == (1,)
+                """,
+            }
+        )
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+        return local_remote
+
+    def test_generated_method_through_reexport(self, package):
+        changepyfile(
+            package.testdir,
+            **{"pkg/types": PKG_TYPES + "        flag: bool = False\n"},
+        )
+        result = package.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1)
+
+    def test_function_body_of_imported_module(self, package):
+        changepyfile(
+            package.testdir,
+            **{
+                "pkg/types": PKG_TYPES
+                + "\n        def text(self):\n            return 'a'\n"
+            },
+        )
+        package.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+        changepyfile(
+            package.testdir,
+            **{
+                "pkg/types": PKG_TYPES
+                + "\n        def text(self):\n            return 'b'\n"
+            },
+        )
+        result = package.runpytest_inprocess("--testmon")
+        result.assert_outcomes()
+
+    def test_module_not_named_by_the_import(self, package):
+        changepyfile(
+            package.testdir,
+            **{
+                "pkg/other": """
+                    LIMIT = 2
+
+                    def helper():
+                        return 1
+                """
+            },
+        )
+        result = package.runpytest_inprocess("--testmon")
+        result.assert_outcomes()
+
+    def test_dataclass_default(self, local_remote):
+        source = """
+            from dataclasses import dataclass
+
+            @dataclass
+            class Config:
+                retries: int = {}
+        """
+        local_remote.makepyfile(
+            settings=source.format(1),
+            test_a="""
+                from settings import Config
+
+                def test_retries():
+                    assert Config().retries == 1
+            """,
+        )
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+        changepyfile(local_remote.testdir, settings=source.format(2))
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1)
+
+    def test_relative_and_star_imports(self, local_remote):
+        local_remote.makepyfile(
+            **{
+                "app/__init__": "",
+                "app/consts": "A = 1\n",
+                "app/api": "from .consts import *\n",
+                "app/tests/__init__": "",
+                "app/tests/test_a": """
+                    from ..api import A
+
+                    def test_a():
+                        assert A == 1
+                """,
+            }
+        )
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+        changepyfile(local_remote.testdir, **{"app/consts": "A = 2\n"})
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1)
 
 
 class TestPytestReportHeader:
@@ -1205,7 +1329,8 @@ def test_add():    assert add(1, 2) == 3
         )
         result = local_remote.runpytest_inprocess("--testmon")
 
-        result.assert_outcomes(passed=1, failed=1)
+        # test_a does not run: a function that is added changes no other block.
+        result.assert_outcomes(failed=1)
 
     def test_new_igco(self, local_remote):
         a = local_remote.makepyfile(
@@ -2045,7 +2170,431 @@ def test_git_shas_mocking_works(testdir, git_repo, mocker):
     assert len(read_source_sha_mock.mock_calls) == 2
 
 
+class TestFunctionBlocks:
+    """A change of a function's signature or decorators affects the tests that ran the function."""
+
+    LIB = """
+        import functools
+
+        def one(a=1):
+            return a
+
+        @functools.lru_cache(maxsize=1)
+        def two():
+            return 2
+    """
+    TEST_A = """
+        import lib
+
+        def test_one():
+            assert lib.one() == 1
+
+        def test_two():
+            assert lib.two() == 2
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, outcomes",
+        [
+            ("a=1", "a=2", {"failed": 1}),
+            ("maxsize=1", "maxsize=2", {"passed": 1}),
+            ("@functools.lru_cache(maxsize=1)", "", {"passed": 1}),
+        ],
+    )
+    def test_only_the_tests_running_the_function(
+        self, local_remote, old, new, outcomes
+    ):
+        local_remote.makepyfile(lib=self.LIB, test_a=self.TEST_A)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        assert old in self.LIB
+        changepyfile(local_remote.testdir, lib=self.LIB.replace(old, new))
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            **outcomes, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+    def test_unskipped_test_runs(self, local_remote):
+        test_a = """
+            import pytest
+
+            @pytest.mark.skip
+            def test_add():
+                1/0
+
+            def test_2():
+                pass
+        """
+        local_remote.makepyfile(test_a=test_a)
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1, skipped=1)
+
+        changepyfile(
+            local_remote.testdir, test_a=test_a.replace("@pytest.mark.skip", "")
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+    TWO_TESTS = """
+        def test_one():
+            pass
+
+        def test_two():
+            pass
+    """
+
+    @pytest.mark.parametrize(
+        "added, outcomes",
+        [
+            ("def test_new():\n    assert False\n", {"failed": 1}),
+            ("def helper():\n    pass\n", {}),
+        ],
+    )
+    def test_added_function_leaves_the_tests_of_the_file(
+        self, local_remote, added, outcomes
+    ):
+        test_a = textwrap.dedent(self.TWO_TESTS)
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        changepyfile(local_remote.testdir, test_a=test_a + "\n" + added)
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            **outcomes, deselected=0 if local_remote.name == "xdist" else 2
+        )
+        # The file was collected, so the next run can skip it again.
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            **outcomes,
+            deselected=0 if local_remote.name == "xdist" or not outcomes else 2,
+        )
+
+    def test_added_test_method_runs_alone(self, local_remote):
+        test_a = textwrap.dedent(
+            """
+            class TestA:
+                def test_one(self):
+                    pass
+
+                def test_two(self):
+                    pass
+            """
+        )
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a + "\n    def test_new(self):\n        assert False\n",
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 2
+        )
+
+    def test_inherited_test_is_found_in_the_other_file(self, local_remote):
+        """A test added to a base class is a new test of the subclasses, wherever they are."""
+        base = textwrap.dedent(
+            """
+            class Base:
+                def test_one(self):
+                    pass
+            """
+        )
+        local_remote.makepyfile(
+            base=base,
+            test_a="""
+                from base import Base
+
+                class TestA(Base):
+                    pass
+            """,
+        )
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(
+            local_remote.testdir,
+            base=base + "\n    def test_new(self):\n        assert False\n",
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1, failed=1)
+
+    def test_changed_test_file_of_another_name(self, local_remote):
+        """A file that holds tests although python_files does not match it."""
+        checks = "def test_one():\n    pass\n"
+        local_remote.makepyfile(checks=checks)
+        local_remote.runpytest_inprocess("--testmon", "checks.py").assert_outcomes(
+            passed=1
+        )
+
+        changepyfile(
+            local_remote.testdir,
+            checks=checks + "\ndef test_new():\n    assert False\n",
+        )
+        local_remote.runpytest_inprocess("--testmon", "-k", "nothing", "checks.py")
+        result = local_remote.runpytest_inprocess("--testmon", "checks.py")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+    def test_added_test_waits_for_a_run_that_collects_its_file(self, local_remote):
+        """Shards: the run that judges the change of a file is not the one that collects it."""
+        test_a = textwrap.dedent(self.TWO_TESTS)
+        test_b = "def test_b():\n    pass\n"
+        local_remote.makepyfile(test_a=test_a, test_b=test_b)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=3)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a + "\ndef test_new():\n    assert False\n",
+        )
+        result = local_remote.runpytest_inprocess("--testmon", "test_b.py")
+        result.assert_outcomes()
+        for _ in range(2):  # it failed, so it runs again
+            result = local_remote.runpytest_inprocess("--testmon")
+            result.assert_outcomes(
+                failed=1, deselected=0 if local_remote.name == "xdist" else 2
+            )
+
+    def test_deselected_added_test_runs_later(self, local_remote):
+        test_a = textwrap.dedent(self.TWO_TESTS)
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a + "\ndef test_new():\n    assert False\n",
+        )
+        local_remote.runpytest_inprocess("--testmon", "-k", "test_one")
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 2
+        )
+
+    def test_overriding_method_affects_the_tests_of_the_file(self, local_remote):
+        lib = """
+            class Base:
+                def value(self):
+                    return 1
+
+            class Derived(Base):
+                def other(self):
+                    return 0
+        """
+        local_remote.makepyfile(
+            lib=lib,
+            test_a="""
+                import lib
+
+                def test_value():
+                    derived = lib.Derived()
+                    assert derived.other() == 0
+                    assert derived.value() == 1
+            """,
+        )
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(
+            local_remote.testdir,
+            lib=textwrap.dedent(lib) + "\n    def value(self):\n        return 2\n",
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1)
+
+    def test_added_test_runs_in_every_environment(self, local_remote):
+        """The storage may know the new version of the file from another environment."""
+        test_a = textwrap.dedent(self.TWO_TESTS)
+        local_remote.makepyfile(test_a=test_a)
+        for environment in ("a", "b"):
+            result = local_remote.runpytest_inprocess(
+                "--testmon", f"--testmon-env={environment}"
+            )
+            result.assert_outcomes(passed=2)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a + "\ndef test_new():\n    assert False\n",
+        )
+        for environment in ("a", "b"):
+            result = local_remote.runpytest_inprocess(
+                "--testmon", f"--testmon-env={environment}"
+            )
+            result.assert_outcomes(
+                failed=1, deselected=0 if local_remote.name == "xdist" else 2
+            )
+
+    @pytest.mark.parametrize(
+        "added",
+        [
+            "def setup_function():\n    raise Exception\n",
+            "def setup_module():\n    raise Exception\n",
+            "import pytest\n\n@pytest.fixture(autouse=True)\ndef broken():\n"
+            "    raise Exception\n",
+        ],
+    )
+    def test_added_function_that_pytest_finds_by_name(self, local_remote, added):
+        test_a = "def test_one():\n    pass\n"
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(local_remote.testdir, test_a=added + "\n" + test_a)
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(errors=1)
+
+    def test_fixture_made_autouse(self, local_remote):
+        test_a = textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.fixture
+            def broken():
+                raise Exception
+
+            def test_one():
+                pass
+            """
+        )
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a.replace("@pytest.fixture", "@pytest.fixture(autouse=True)"),
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(errors=1)
+
+    @pytest.mark.parametrize("base_file", [False, True])
+    def test_unskipped_inherited_test_runs(self, local_remote, base_file):
+        """The test's node id names the class it is collected in, not the one defining it."""
+        base = textwrap.dedent(
+            """
+            import pytest
+
+            class BaseChecks:
+                @pytest.mark.skip
+                def test_ready(self):
+                    assert False
+            """
+        )
+        test_a = textwrap.dedent(
+            """
+            class TestChecks(BaseChecks):
+                pass
+
+            def test_other():
+                pass
+            """
+        )
+        if base_file:
+            local_remote.makepyfile(
+                base=base, test_a="from base import BaseChecks\n" + test_a
+            )
+        else:
+            local_remote.makepyfile(test_a=base + test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(
+            passed=1, skipped=1
+        )
+
+        if base_file:
+            changepyfile(
+                local_remote.testdir, base=base.replace("    @pytest.mark.skip\n", "")
+            )
+        else:
+            changepyfile(
+                local_remote.testdir,
+                test_a=(base + test_a).replace("    @pytest.mark.skip\n", ""),
+            )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+    def test_parametrize_gets_a_value(self, local_remote):
+        test_a = """
+            import pytest
+
+            @pytest.mark.parametrize("a", [1, 2])
+            def test_add(a):
+                assert a < 3
+
+            def test_2():
+                pass
+        """
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=3)
+
+        changepyfile(local_remote.testdir, test_a=test_a.replace("[1, 2]", "[1, 2, 3]"))
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            passed=2, failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+
 class TestPytestCollectionPhase:
+    def test_affected_unittest_test_survives_a_run_that_only_collects(self, testdir):
+        """It was forgotten there, as a test that is gone, and its file skipped from then on."""
+        testdir.makepyfile(
+            lib="""
+            def f():
+                return 1
+        """,
+            test_a="""
+            import unittest
+            import lib
+
+            class T(unittest.TestCase):
+                def test_a(self):
+                    assert lib.f() == 1
+
+            def test_stable():
+                pass
+        """,
+        )
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        changepyfile(
+            testdir,
+            lib="""
+            def f():
+                return 22
+        """,
+        )
+        testdir.runpytest_inprocess("--testmon", "--collect-only")
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1, deselected=1)
+
+    def test_first_test_in_a_file_other_tests_execute(self, testdir):
+        """It has fingerprints and no test of its own that could be affected."""
+        testdir.makepyfile(
+            test_helpers="""
+            def helper():
+                return 1
+        """,
+            test_a="""
+            from test_helpers import helper
+
+            def test_a():
+                assert helper() == 1
+        """,
+        )
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(
+            testdir,
+            test_helpers="""
+            def helper():
+                return 1
+
+            def test_new():
+                assert False
+        """,
+        )
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1)  # test_a.py is not collected
+
     def test_sync_after_collectionerror(self, local_remote):
         local_remote.makepyfile(
             test_a="""
@@ -2955,6 +3504,10 @@ class TestPrioritization:
         result.assert_outcomes(passed=1)
 
 
+# The block of this function, whatever is around it in the file.
+TEST_1_PRINTS_1928 = Module("def test_1():\n    print(1928)\n").blocks[0].crc
+
+
 class TestPlusCov:
     @pytest.mark.skipif(
         "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
@@ -2974,10 +3527,12 @@ class TestPlusCov:
         )
         with CoreTestmonData("") as td:
             result.stdout.fnmatch_lines(["*test_a.py       4      0   100%*"])
-            checksums = blob_to_checksums(
-                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
-            )
-            assert create_fingerprint_source("print(1928)", {1})[0] in checksums
+            checksums = [
+                checksum
+                for (blob,) in td.db.con.execute("select checksums from fp")
+                for checksum in blob_to_checksums(blob)
+            ]
+            assert TEST_1_PRINTS_1928 in checksums
 
     @pytest.mark.skipif(
         "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
@@ -3008,10 +3563,12 @@ class TestPlusCov:
         result.stdout.no_fnmatch_line("test_a.py **")
         result.stdout.fnmatch_lines(["TOTAL           1      0   100%"])
         with CoreTestmonData("") as td:
-            checksums = blob_to_checksums(
-                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
-            )
-            assert create_fingerprint_source("print(1928)", {1})[0] in checksums
+            checksums = [
+                checksum
+                for (blob,) in td.db.con.execute("select checksums from fp")
+                for checksum in blob_to_checksums(blob)
+            ]
+            assert TEST_1_PRINTS_1928 in checksums
 
     @pytest.mark.skipif(
         "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
@@ -3039,10 +3596,12 @@ class TestPlusCov:
         result.stdout.fnmatch_lines(["TOTAL                 0      0   100%*"])
 
         with CoreTestmonData("") as td:
-            checksums = blob_to_checksums(
-                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
-            )
-            assert create_fingerprint_source("print(1928)", {1})[0] in checksums
+            checksums = [
+                checksum
+                for (blob,) in td.db.con.execute("select checksums from fp")
+                for checksum in blob_to_checksums(blob)
+            ]
+            assert TEST_1_PRINTS_1928 in checksums
 
 
 class TestXdist(object):
@@ -3164,19 +3723,19 @@ class TestForcedFlag(object):
         with CoreTestmonData("") as testmon_data:
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test WHERE forced IS NULL"
+                    "SELECT count(*) FROM test WHERE forced IS NULL AND name != '::<collected>'"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test WHERE forced == 0"
+                    "SELECT count(*) FROM test WHERE forced == 0 AND name != '::<collected>'"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test WHERE forced == 1"
+                    "SELECT count(*) FROM test WHERE forced == 1 AND name != '::<collected>'"
                 ).fetchone()[0]
                 == 0
             )
