@@ -55,4 +55,7 @@ dev = [
     "tox",
     "tox-gh-actions",
     "pre-commit",
+    # Used by dogfood/install_selector.py in the standalone client environment.
+    "pip",
+    "wheel",
 ]

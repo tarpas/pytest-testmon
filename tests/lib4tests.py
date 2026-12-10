@@ -18,6 +18,7 @@ SNAPSHOT_ATTRIBUTES = (
     "stable_test_names",
     "stable_files",
     "failing_tests",
+    "_environment",
 )
 
 
