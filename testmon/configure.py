@@ -1,3 +1,4 @@
+import os
 import sys
 import re
 
@@ -21,7 +22,10 @@ def _is_debugger():
 
 def _is_coverage():
     # An outer coverage.py measurement, e.g. `coverage run -m pytest`. Starting
-    # testmon's own Coverage would pause it for the whole session.
+    # testmon's own Coverage would pause it for the whole session. A session
+    # which a running test started shares its lines with the outer one instead.
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
     return Coverage.current() is not None
 
 

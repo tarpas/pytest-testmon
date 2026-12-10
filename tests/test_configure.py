@@ -101,10 +101,16 @@ class TestConfigure:
         ) == TmConf("testmon: ", True, True)
 
     def test_is_coverage_detects_outer_measurement(self, monkeypatch):
+        monkeypatch.delenv("PYTEST_CURRENT_TEST")
         monkeypatch.setattr(Coverage, "current", classmethod(lambda cls: None))
         assert not configure._is_coverage()
         monkeypatch.setattr(Coverage, "current", classmethod(lambda cls: object()))
         assert configure._is_coverage()
+
+    def test_is_coverage_ignores_measurement_of_running_test(self, monkeypatch):
+        monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_x.py::test_x (call)")
+        monkeypatch.setattr(Coverage, "current", classmethod(lambda cls: object()))
+        assert not configure._is_coverage()
 
     @pytest.mark.parametrize("started, collect", [(False, False), (True, True)])
     def test_cov_plugin_counts_only_when_started(
