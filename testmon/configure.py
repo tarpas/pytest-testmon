@@ -20,11 +20,25 @@ def _is_debugger():
     return sys.gettrace() and not isinstance(sys.gettrace(), Tracer)
 
 
+def _inside_running_test():
+    # True for a session which a test of this same process started. A
+    # subprocess inherits PYTEST_CURRENT_TEST, so look at the call stack.
+    frame = sys._getframe(1)  # pylint: disable=protected-access
+    while frame is not None:
+        code = frame.f_code
+        if code.co_name == "runtestprotocol" and code.co_filename.endswith(
+            os.path.join("_pytest", "runner.py")
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _is_coverage():
     # An outer coverage.py measurement, e.g. `coverage run -m pytest`. Starting
     # testmon's own Coverage would pause it for the whole session. A session
     # which a running test started shares its lines with the outer one instead.
-    if "PYTEST_CURRENT_TEST" in os.environ:
+    if _inside_running_test():
         return False
     return Coverage.current() is not None
 

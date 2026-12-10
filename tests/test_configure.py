@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -101,16 +102,29 @@ class TestConfigure:
         ) == TmConf("testmon: ", True, True)
 
     def test_is_coverage_detects_outer_measurement(self, monkeypatch):
-        monkeypatch.delenv("PYTEST_CURRENT_TEST")
+        monkeypatch.setattr(configure, "_inside_running_test", lambda: False)
         monkeypatch.setattr(Coverage, "current", classmethod(lambda cls: None))
         assert not configure._is_coverage()
         monkeypatch.setattr(Coverage, "current", classmethod(lambda cls: object()))
         assert configure._is_coverage()
 
     def test_is_coverage_ignores_measurement_of_running_test(self, monkeypatch):
-        monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_x.py::test_x (call)")
         monkeypatch.setattr(Coverage, "current", classmethod(lambda cls: object()))
+        assert configure._inside_running_test()
         assert not configure._is_coverage()
+
+    def test_inherited_current_test_is_not_a_running_test(self, testdir):
+        testdir.makepyfile(
+            check="""
+            import os
+            from testmon import configure
+
+            assert "PYTEST_CURRENT_TEST" in os.environ
+            assert not configure._inside_running_test()
+            """
+        )
+        result = testdir.run(sys.executable, "check.py")
+        assert result.ret == 0, result.stderr.str()
 
     @pytest.mark.parametrize("started, collect", [(False, False), (True, True)])
     def test_cov_plugin_counts_only_when_started(
