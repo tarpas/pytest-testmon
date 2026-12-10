@@ -17,6 +17,10 @@ affected tests](https://testmon.org/blog/determining-affected-tests/?ref=readme)
     # only run tests affected by recent changes
     pytest --testmon
 
+    # or run all the tests, the ones most likely to fail first,
+    # and stop at the first failure
+    pytest --testmon-noselect -x
+
 To learn more about different options you can use with testmon, please
 head to [testmon.org](https://testmon.org/local/?ref=readme)
 
