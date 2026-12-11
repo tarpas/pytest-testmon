@@ -61,7 +61,8 @@ def pytest_addoption(parser):
         action="store_true",
         dest="testmon_noselect",
         help=(
-            "Reorder and prioritize the tests most likely to fail first, but don't deselect anything. "
+            "Reorder and prioritize the tests most likely to fail first, but don't deselect anything: "
+            "the tests that failed last time run first, then the tests affected by changes. "
             "Forced if you use -m, -k, -l, -lf, test_file.py::test_name"
         ),
     )
@@ -535,6 +536,7 @@ class TestmonXdistSync:
                 "unlisted_files": list(select.unlisted_files),
                 "deselected_tests": list(select.deselected_tests),
                 "to_run": list(select.to_run),
+                "failed_tests": list(select.failed_tests),
                 "checked_files": {
                     file: digest.hex() for file, digest in select.checked_files.items()
                 },
@@ -616,6 +618,7 @@ class TestmonSelect:  # pylint: disable=too-many-instance-attributes
             self.unlisted_files = set(selection["unlisted_files"])
             self.deselected_tests = set(selection["deselected_tests"])
             self.to_run = set(selection["to_run"])
+            self.failed_tests = set(selection.get("failed_tests", ()))
             self.checked_files = {
                 file: bytes.fromhex(digest)
                 for file, digest in selection["checked_files"].items()
@@ -637,6 +640,7 @@ class TestmonSelect:  # pylint: disable=too-many-instance-attributes
             testmon_data.stable_test_names - testmon_data.failed_test_names
         )
         self.to_run = set(testmon_data.plan.tests) if testmon_data.plan else set()
+        self.failed_tests = set(testmon_data.failed_test_names or ())
         self.checked_files = dict(testmon_data.checked_files)
 
     @property
@@ -697,6 +701,8 @@ class TestmonSelect:  # pylint: disable=too-many-instance-attributes
         self._deselected = len(deselected)
 
         sort_items_by_duration(selected, self.avg_durations)
+        # The tests that failed last time run first, the fastest of them first.
+        selected.sort(key=lambda item: item.nodeid not in self.failed_tests)
 
         if self.config.testmon_config.select:
             items[:] = selected
