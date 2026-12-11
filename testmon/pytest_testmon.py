@@ -483,10 +483,10 @@ class TestmonCollect:
 
     def _save_batch(self, worker, nodes, imports, index):
         pending = self.pending_phases[worker]
-        executions = self.testmon_data.get_tests_fingerprints(
+        executions, dependency_sets = self.testmon_data.get_tests_fingerprints(
             nodes, pending, imports, index
         )
-        self.testmon_data.save_test_execution_file_fps(executions)
+        self.testmon_data.save_test_execution_file_fps(executions, dependency_sets)
         for node in nodes:
             pending.pop(node, None)
 

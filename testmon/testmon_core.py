@@ -42,7 +42,7 @@ from testmon.process_code import (
 )
 from testmon.imports import ImportGraph, NameGraph
 
-from testmon.common import DepsNOutcomes, TestExecutions
+from testmon.common import DepsNOutcomes, FileFp, TestExecutions
 from testmon.codec import FAILED, RUN_ALL, SKIP
 from testmon.stores import (  # pylint: disable=unused-import
     REMOTE_ERRORS,
@@ -355,8 +355,6 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         self._executed = [0, 0.0]  # tests that had to run, and their seconds
         self._settings = {}
         self.names = NameGraph(self.source_tree)
-        self.dependency_sets = {}  # digest -> dependency records
-        self._set_digest = {}  # files and their checksums -> digest
 
     @classmethod
     def for_local_run(  # pylint: disable=too-many-arguments
@@ -559,7 +557,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
 
     def get_tests_fingerprints(
         self, nodes_files_lines, reports, nodes_imports=None, module_index=None
-    ) -> TestExecutions:
+    ) -> tuple[TestExecutions, dict[str, list[FileFp]]]:
         """The dependencies of each test, from the lines it covered.
 
         In a file it executed: the blocks with a covered line, the global block and the
@@ -568,6 +566,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         with the module index of the process that ran the tests.
         """
         test_executions_fingerprints = {}
+        # Only the current batch shares work for equal dependency sets.
+        sets_by_key = {}
         nodes_imports = nodes_imports or {}
         self.names.use(module_index)
         for context in nodes_files_lines:
@@ -589,14 +589,15 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                     for filename in executed
                 ]
             }
-            dependency_set = self.dependency_set(checksums)
-            if dependency_set:
-                deps_n_outcomes["dependency_set"] = dependency_set
+            if checksums:
+                deps_n_outcomes["dependency_set"] = self.dependency_set(
+                    checksums, sets_by_key
+                )
 
             deps_n_outcomes.update(process_result(reports.get(context, {})))
             deps_n_outcomes["forced"] = self.is_stable(context)
             test_executions_fingerprints[context] = deps_n_outcomes
-        return test_executions_fingerprints
+        return test_executions_fingerprints, dict(sets_by_key.values())
 
     def _depend(self, checksums, filename, blocks):
         for file, found in self.names.reached(filename, blocks).items():
@@ -611,12 +612,11 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             "method_checksums": sorted(checksums),
         }
 
-    def dependency_set(self, checksums):
+    def dependency_set(self, checksums, sets_by_key):
         """Digest of the dependency set for the files a test depends on without
         executing a line there: the modules it imports (see testmon.imports) and the
         blocks of the names it reads. checksums: {filename: checksums of the blocks}.
-        Tests with the same dependencies share the set, so it is stored once; None if
-        there is nothing to depend on.
+        Tests with the same dependencies share one record list within this batch.
         """
         key = tuple(
             sorted(
@@ -624,22 +624,16 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                 for filename, found in checksums.items()
             )
         )
-        if key not in self._set_digest:
+        if key not in sets_by_key:
             records = [self._record(filename, found) for filename, found in key]
-            digest = None
-            if records:
-                digest = hashlib.blake2b(
-                    repr(
-                        [
-                            (r["filename"], r["fsha"], r["method_checksums"])
-                            for r in records
-                        ]
-                    ).encode(),
-                    digest_size=16,
-                ).hexdigest()
-                self.dependency_sets[digest] = records
-            self._set_digest[key] = digest
-        return self._set_digest[key]
+            digest = hashlib.blake2b(
+                repr(
+                    [(r["filename"], r["fsha"], r["method_checksums"]) for r in records]
+                ).encode(),
+                digest_size=16,
+            ).hexdigest()
+            sets_by_key[key] = (digest, records)
+        return sets_by_key[key][0]
 
     def sync_db_fs_tests(self, retain, complete=True):
         """After collection: tell the stores which tests the collected files have.
@@ -807,24 +801,19 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         for receiver in self.receivers:
             receiver.report(list(facts))
 
-    def save_test_execution_file_fps(self, test_executions_fingerprints):
+    def save_test_execution_file_fps(
+        self, test_executions_fingerprints, dependency_sets=None
+    ):
         for outcome in test_executions_fingerprints.values():
             if "duration" in outcome and not outcome.get("forced"):
                 self._executed[0] += 1
                 self._executed[1] += outcome.get("duration") or 0
-        digests = {
-            outcome["dependency_set"]
-            for outcome in test_executions_fingerprints.values()
-            if outcome.get("dependency_set")
-        }
         self._report(
             {
                 "fact": "results",
                 "tests": test_executions_fingerprints,
                 # The sets the tests name in "dependency_set": {digest: records}.
-                "dependency_sets": {
-                    digest: self.dependency_sets[digest] for digest in digests
-                },
+                "dependency_sets": dependency_sets or {},
             }
         )
 
