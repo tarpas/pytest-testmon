@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 
 from pathlib import Path
+from typing import NamedTuple
 import pytest
 
 from _pytest.config import ExitCode, Config
@@ -401,6 +402,11 @@ def pytest_unconfigure(config):
         config.testmon_data.close_connection()
 
 
+class PhaseResult(NamedTuple):
+    outcome: str
+    duration: float
+
+
 class TestmonCollect:
     def __init__(
         self, testmon, testmon_data: TestmonData, running_as="single", cov_plugin=None
@@ -409,7 +415,7 @@ class TestmonCollect:
         self.testmon: TestmonCollector = testmon
         self._running_as = running_as
 
-        self.reports = defaultdict(lambda: {})
+        self.pending_phases = defaultdict(dict)
         self.raw_test_names = []
         self.cov_plugin = cov_plugin
         self._sessionstarttime = time.time()
@@ -457,35 +463,42 @@ class TestmonCollect:
                 report
             )  # under xdist, report is serialized on the worker and sent to the controller
 
-    @pytest.hookimpl
+    @pytest.hookimpl(trylast=True)
     def pytest_runtest_logreport(self, report):
         if self._running_as == "worker":
             return
 
-        self.reports[report.nodeid][report.when] = report
+        # Workers flush independently and can run the same nodeid (--dist=each).
+        worker = getattr(report, "worker_id", None)
+        phases = self.pending_phases[worker].setdefault(report.nodeid, {})
+        phases[report.when] = PhaseResult(report.outcome, report.duration)
         if report.when == "teardown" and hasattr(report, "nodes_files_lines"):
-            if report.nodes_files_lines:
-                test_executions_fingerprints = self.testmon_data.get_tests_fingerprints(
-                    report.nodes_files_lines,
-                    self.reports,
-                    getattr(report, "nodes_imports", None),
-                    getattr(report, "module_index", None),
-                )
-                self.testmon_data.save_test_execution_file_fps(
-                    test_executions_fingerprints
-                )
+            # Pytest's terminal statistics may retain the report until exit.
+            # These fields belong to testmon and have already crossed the wire.
+            nodes = report.__dict__.pop("nodes_files_lines")
+            imports = report.__dict__.pop("nodes_imports", None)
+            index = report.__dict__.pop("module_index", None)
+            if nodes:
+                self._save_batch(worker, nodes, imports, index)
+
+    def _save_batch(self, worker, nodes, imports, index):
+        pending = self.pending_phases[worker]
+        executions = self.testmon_data.get_tests_fingerprints(
+            nodes, pending, imports, index
+        )
+        self.testmon_data.save_test_execution_file_fps(executions)
+        for node in nodes:
+            pending.pop(node, None)
 
     def pytest_keyboard_interrupt(self, excinfo):  # pylint: disable=unused-argument
         if self._running_as == "single":
-            nodes_files_lines = self.testmon.get_batch_coverage_data()
-
-            test_executions_fingerprints = self.testmon_data.get_tests_fingerprints(
-                nodes_files_lines,
-                self.reports,
-                self.testmon.nodes_imports(nodes_files_lines),
-                self.testmon.module_index(nodes_files_lines),
+            nodes = self.testmon.get_batch_coverage_data()
+            self._save_batch(
+                None,
+                nodes,
+                self.testmon.nodes_imports(nodes),
+                self.testmon.module_index(nodes),
             )
-            self.testmon_data.save_test_execution_file_fps(test_executions_fingerprints)
             self.testmon.close()
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument

@@ -593,7 +593,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             if dependency_set:
                 deps_n_outcomes["dependency_set"] = dependency_set
 
-            deps_n_outcomes.update(process_result(reports[context]))
+            deps_n_outcomes.update(process_result(reports.get(context, {})))
             deps_n_outcomes["forced"] = self.is_stable(context)
             test_executions_fingerprints[context] = deps_n_outcomes
         return test_executions_fingerprints
