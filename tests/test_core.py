@@ -31,9 +31,9 @@ pytest_plugins = ("pytester",)
 FINGERPRINT0 = create_fingerprint_source("", {1})
 FINGERPRINT1 = create_fingerprint_source("FINGERPRINT1", {1})
 
-FPF1 = create_fingerprint_source("F1", {1})
-FPFA = create_fingerprint_source("FA", {1})
-FPFA2 = create_fingerprint_source("FA2", {2})
+FPF1 = sorted(create_fingerprint_source("F1", {1}))  # sorted, as they are stored
+FPFA = sorted(create_fingerprint_source("FA", {1}))
+FPFA2 = sorted(create_fingerprint_source("FA2", {2}))
 
 
 class CoreTestmonDataForTest(CoreTestmonData):

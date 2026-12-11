@@ -36,12 +36,11 @@ from testmon.common import (
 )
 
 from testmon.process_code import (
-    create_fingerprint,
+    covered_blocks,
     get_source_sha,
-    root_fingerprint,
     Module,
 )
-from testmon.imports import ImportGraph
+from testmon.imports import ImportGraph, NameGraph
 
 from testmon.common import DepsNOutcomes, TestExecutions
 from testmon.codec import FAILED, RUN_ALL, SKIP
@@ -58,7 +57,8 @@ from testmon.stores import (  # pylint: disable=unused-import
 )
 
 # Bump when results from an earlier collector can lack a required dependency.
-FINGERPRINT_VERSION = 1
+# 2: name blocks. A test depends on the blocks of the names it reads, also in other modules.
+FINGERPRINT_VERSION = 2
 
 TEST_BATCH_SIZE = 250
 
@@ -354,8 +354,9 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         self._opened = False  # the receivers have the `run` fact
         self._executed = [0, 0.0]  # tests that had to run, and their seconds
         self._settings = {}
+        self.names = NameGraph(self.source_tree)
         self.dependency_sets = {}  # digest -> dependency records
-        self._imports_digest = {}  # imported files -> digest
+        self._set_digest = {}  # files and their checksums -> digest
 
     @classmethod
     def for_local_run(  # pylint: disable=too-many-arguments
@@ -557,26 +558,38 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         )
 
     def get_tests_fingerprints(
-        self, nodes_files_lines, reports, nodes_imports=None
+        self, nodes_files_lines, reports, nodes_imports=None, module_index=None
     ) -> TestExecutions:
+        """The dependencies of each test, from the lines it covered.
+
+        In a file it executed: the blocks with a covered line, the global block and the
+        decorator block. In a module it only imports (nodes_imports): the latter two.
+        And the blocks of the names all these read (testmon.imports.NameGraph), followed
+        with the module index of the process that ran the tests.
+        """
         test_executions_fingerprints = {}
         nodes_imports = nodes_imports or {}
+        self.names.use(module_index)
         for context in nodes_files_lines:
-            deps_n_outcomes: DepsNOutcomes = {"deps": []}
-
+            checksums = {}  # filename: checksums of the blocks the test depends on
+            executed = []
             for filename, covered in nodes_files_lines[context].items():
                 if os.path.exists(os.path.join(self.rootdir, filename)):
                     module = self.source_tree.get_file(filename)
-                    fingerprint = create_fingerprint(module, covered)
-                    deps_n_outcomes["deps"].append(
-                        {
-                            "filename": filename,
-                            "mtime": module.mtime,
-                            "fsha": module.fs_fsha,
-                            "method_checksums": fingerprint,
-                        }
-                    )
-            dependency_set = self.dependency_set(nodes_imports.get(context, ()))
+                    executed.append(filename)
+                    checksums.setdefault(filename, set())
+                    self._depend(checksums, filename, covered_blocks(module, covered))
+            for filename in nodes_imports.get(context, ()):
+                module = self.source_tree.get_file(filename)
+                if module:
+                    self._depend(checksums, filename, module.around)
+            deps_n_outcomes: DepsNOutcomes = {
+                "deps": [
+                    self._record(filename, checksums.pop(filename))
+                    for filename in executed
+                ]
+            }
+            dependency_set = self.dependency_set(checksums)
             if dependency_set:
                 deps_n_outcomes["dependency_set"] = dependency_set
 
@@ -585,27 +598,34 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             test_executions_fingerprints[context] = deps_n_outcomes
         return test_executions_fingerprints
 
-    def dependency_set(self, imported_files):
-        """Digest of the dependency set for the modules a test imported without
-        executing a line there (see testmon.imports): the test depends on their
-        module-level code. Tests that executed the same files share the set, so
-        it is built once and stored once; None if there is nothing to depend on.
+    def _depend(self, checksums, filename, blocks):
+        for file, found in self.names.reached(filename, blocks).items():
+            checksums.setdefault(file, set()).update(found)
+
+    def _record(self, filename, checksums):
+        module = self.source_tree.get_file(filename)
+        return {
+            "filename": filename,
+            "mtime": module.mtime,
+            "fsha": module.fs_fsha,
+            "method_checksums": sorted(checksums),
+        }
+
+    def dependency_set(self, checksums):
+        """Digest of the dependency set for the files a test depends on without
+        executing a line there: the modules it imports (see testmon.imports) and the
+        blocks of the names it reads. checksums: {filename: checksums of the blocks}.
+        Tests with the same dependencies share the set, so it is stored once; None if
+        there is nothing to depend on.
         """
-        imported_files = tuple(imported_files)
-        if imported_files not in self._imports_digest:
-            records = []
-            for filename in imported_files:
-                module = self.source_tree.get_file(filename)
-                fingerprint = root_fingerprint(module) if module else None
-                if fingerprint:
-                    records.append(
-                        {
-                            "filename": filename,
-                            "mtime": module.mtime,
-                            "fsha": module.fs_fsha,
-                            "method_checksums": fingerprint,
-                        }
-                    )
+        key = tuple(
+            sorted(
+                (filename, tuple(sorted(found)))
+                for filename, found in checksums.items()
+            )
+        )
+        if key not in self._set_digest:
+            records = [self._record(filename, found) for filename, found in key]
             digest = None
             if records:
                 digest = hashlib.blake2b(
@@ -618,8 +638,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                     digest_size=16,
                 ).hexdigest()
                 self.dependency_sets[digest] = records
-            self._imports_digest[imported_files] = digest
-        return self._imports_digest[imported_files]
+            self._set_digest[key] = digest
+        return self._set_digest[key]
 
     def sync_db_fs_tests(self, retain, complete=True):
         """After collection: tell the stores which tests the collected files have.
@@ -1063,6 +1083,11 @@ class TestmonCollector:
 
     def nodes_imports(self, nodes_files_lines):
         return self.import_graph.nodes_imports(nodes_files_lines)
+
+    def module_index(self, nodes_files_lines):
+        """The project modules this process imported, for the names the tests of a
+        batch read (see testmon.imports.NameGraph); None between batches."""
+        return self.import_graph.index() if nodes_files_lines else None
 
     def forward_lines(self, lines_data):
         """Give every coverage this one took over from the lines of the files it measures."""

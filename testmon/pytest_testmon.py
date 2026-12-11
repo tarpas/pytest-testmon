@@ -452,6 +452,7 @@ class TestmonCollect:
             report = result.get_result()
             report.nodes_files_lines = self.testmon.get_batch_coverage_data()
             report.nodes_imports = self.testmon.nodes_imports(report.nodes_files_lines)
+            report.module_index = self.testmon.module_index(report.nodes_files_lines)
             result.force_result(
                 report
             )  # under xdist, report is serialized on the worker and sent to the controller
@@ -468,6 +469,7 @@ class TestmonCollect:
                     report.nodes_files_lines,
                     self.reports,
                     getattr(report, "nodes_imports", None),
+                    getattr(report, "module_index", None),
                 )
                 self.testmon_data.save_test_execution_file_fps(
                     test_executions_fingerprints
@@ -481,6 +483,7 @@ class TestmonCollect:
                 nodes_files_lines,
                 self.reports,
                 self.testmon.nodes_imports(nodes_files_lines),
+                self.testmon.module_index(nodes_files_lines),
             )
             self.testmon_data.save_test_execution_file_fps(test_executions_fingerprints)
             self.testmon.close()

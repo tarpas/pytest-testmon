@@ -321,6 +321,376 @@ class TestImportDependencies:
         result.assert_outcomes(failed=1)
 
 
+class TestNameBlocks:
+    """A module-level name is a block of its own. Its change runs the tests that read
+    the name, in any module, and no other test."""
+
+    PROJECT = {
+        "consts": "LIMIT = 5\nUNUSED = 1\n",
+        "lib": """
+            from consts import LIMIT
+
+            def limit():
+                return LIMIT
+
+            def other():
+                return 1
+        """,
+        "test_a": """
+            from lib import limit, other
+
+            def test_limit():
+                assert limit() == 5
+
+            def test_other():
+                assert other() == 1
+        """,
+    }
+
+    def changed(self, local_remote, before, after, first=None):
+        """The result of the run after the change of some files of the project."""
+        local_remote.makepyfile(**before)
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(**(first or {"passed": 2}))
+        changepyfile(local_remote.testdir, **after)
+        return local_remote.runpytest_inprocess("--testmon")
+
+    @pytest.mark.parametrize(
+        "consts, outcomes",
+        [
+            ("LIMIT = 6\nUNUSED = 1\n", {"failed": 1}),
+            ("LIMIT = 5\nUNUSED = 2\n", {}),
+            ("LIMIT = 5\nUNUSED = 1\nADDED = 3\n", {}),
+            ("UNUSED = 1\n", {"errors": 1}),
+        ],
+        ids=["changed", "another changed", "added", "removed"],
+    )
+    def test_constant_read_by_an_executed_function(
+        self, local_remote, consts, outcomes
+    ):
+        result = self.changed(local_remote, self.PROJECT, {"consts": consts})
+        result.assert_outcomes(**outcomes)
+
+    @pytest.mark.parametrize(
+        "lib",
+        [
+            "import consts\n\ndef limit():\n    return consts.LIMIT\n",
+            "def limit():\n    from consts import LIMIT\n    return LIMIT\n",
+            "def limit():\n    import consts\n    return consts.LIMIT\n",
+            "from consts import *\n\ndef limit():\n    return LIMIT\n",
+        ],
+        ids=["attribute", "local import", "local attribute", "star"],
+    )
+    def test_ways_to_read_a_name_of_another_module(self, local_remote, lib):
+        project = {
+            "consts": self.PROJECT["consts"],
+            "lib": lib + "\ndef other():\n    return 1\n",
+            "test_a": self.PROJECT["test_a"],
+        }
+        result = self.changed(
+            local_remote, project, {"consts": "LIMIT = 6\nUNUSED = 1\n"}
+        )
+        result.assert_outcomes(failed=1)
+
+    def test_value_computed_from_a_name_of_another_module(self, local_remote):
+        project = {
+            "base": "BASE = 5\nOTHER = 1\n",
+            "derived": "from base import BASE\nVALUE = BASE * 2\n",
+            "test_a": """
+                from derived import VALUE
+
+                def test_value():
+                    assert VALUE == 10
+
+                def test_other():
+                    pass
+            """,
+        }
+        result = self.changed(local_remote, project, {"base": "BASE = 6\nOTHER = 1\n"})
+        result.assert_outcomes(failed=1)
+
+    def test_class_attribute_inherited_from_another_module(self, local_remote):
+        project = {
+            "base": "class Base:\n    kind = 'a'\n",
+            "child": "from base import Base\n\nclass Child(Base):\n    pass\n",
+            "test_a": """
+                from child import Child
+
+                def test_kind():
+                    assert Child.kind == 'a'
+            """,
+            "test_b": "def test_unrelated():\n    pass\n",
+        }
+        result = self.changed(
+            local_remote, project, {"base": "class Base:\n    kind = 'b'\n"}
+        )
+        result.assert_outcomes(failed=1)
+
+    def test_name_that_global_code_reads_concerns_the_tests_of_the_module(
+        self, local_remote
+    ):
+        project = dict(self.PROJECT)
+        project["lib"] = textwrap.dedent(project["lib"]) + (
+            "\nclass Config:\n    limit = LIMIT\n"
+        )
+        result = self.changed(
+            local_remote, project, {"consts": "LIMIT = 6\nUNUSED = 1\n"}
+        )
+        result.assert_outcomes(failed=1, passed=1)
+
+    def test_added_import_runs_the_tests_of_its_file(self, local_remote):
+        """A test depends on all module-level code of a file in which it executed a
+        line, as it did before name blocks."""
+        test_a = textwrap.dedent(self.PROJECT["test_a"])
+        added = "import os\n" + test_a + "\ndef test_new():\n    assert not os.sep\n"
+        result = self.changed(local_remote, self.PROJECT, {"test_a": added})
+        result.assert_outcomes(failed=1, passed=2)
+
+    @pytest.mark.parametrize(
+        "values, changed",
+        [
+            (
+                "LIMIT = 1\nVALUE = LIMIT\nLIMIT = 2\n\ndef get():\n    return VALUE\n",
+                "LIMIT = 1\nLIMIT = 2\nVALUE = LIMIT\n\ndef get():\n    return VALUE\n",
+            ),
+            (
+                "VALUE = 1\n\ndef get():\n    return globals()['VALUE']\n",
+                "VALUE = 2\n\ndef get():\n    return globals()['VALUE']\n",
+            ),
+            (
+                "state = []\n_done = state.append(1)\n\ndef get():\n    return len(state)\n",
+                "state = []\n_done = state.extend('ab')\n\ndef get():\n    return len(state)\n",
+            ),
+        ],
+        ids=[
+            "order of assignments",
+            "name read by a string",
+            "effect in an assignment",
+        ],
+    )
+    def test_module_level_code_of_an_executed_file(self, local_remote, values, changed):
+        """What no name tells: the test executed a line in the file, so it runs."""
+        test_read = (
+            "from values import get\n\ndef test_read():\n    assert get() == 1\n"
+        )
+        project = {"values": values, "test_read": test_read}
+        result = self.changed(local_remote, project, {"values": changed}, {"passed": 1})
+        result.assert_outcomes(failed=1)
+
+    def test_module_imported_from_a_module_that_imports_it(self, local_remote):
+        """`config` is `pkg.values`, by the import in `facade`."""
+        project = {
+            "facade": "from pkg import values as config\n",
+            "pkg/__init__": "",
+            "pkg/values": "LIMIT = 1\n",
+            "test_read": """
+                from facade import config
+
+                def test_read():
+                    assert config.LIMIT == 1
+            """,
+        }
+        result = self.changed(
+            local_remote, project, {"pkg/values": "LIMIT = 200\n"}, {"passed": 1}
+        )
+        result.assert_outcomes(failed=1)
+
+    def test_name_that_a_later_star_import_starts_to_bring(self, local_remote):
+        """It stands for the name that the test read from the earlier star import."""
+        project = {
+            "defaults": "LIMIT = 1\n",
+            "overrides": "OTHER = 2\n",
+            "test_read": """
+                from defaults import *
+                from overrides import *
+
+                def test_read():
+                    assert LIMIT == 1
+            """,
+        }
+        result = self.changed(
+            local_remote,
+            project,
+            {"overrides": "OTHER = 2\nLIMIT = 3\n"},
+            {"passed": 1},
+        )
+        result.assert_outcomes(failed=1)
+
+    def test_annotation_that_replaces_the_binding(self, local_remote):
+        """`LIMIT: int` binds nothing, so the import of the name fails."""
+        project = {
+            "values": "LIMIT = 1\n",
+            "test_read": "from values import LIMIT\n\ndef test_read():\n    pass\n",
+        }
+        result = self.changed(
+            local_remote, project, {"values": "LIMIT: int\n"}, {"passed": 1}
+        )
+        result.assert_outcomes(errors=1)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="the block of VALUE does not tell which assignment to LIMIT it read",
+    )
+    def test_assignment_moved_past_another_one(self, local_remote):
+        """In a module where the test executed no line."""
+        project = {
+            "values": "LIMIT = 1\nVALUE = LIMIT\nLIMIT = 2\n",
+            "test_read": "from values import VALUE\n\ndef test_read():\n    assert VALUE == 1\n",
+        }
+        result = self.changed(
+            local_remote,
+            project,
+            {"values": "LIMIT = 1\nLIMIT = 2\nVALUE = LIMIT\n"},
+            {"passed": 1},
+        )
+        result.assert_outcomes(failed=1)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="an attribute read on a parameter is not followed to the module passed in",
+    )
+    def test_module_passed_to_a_function(self, local_remote):
+        project = {
+            "values": "LIMIT = 1\n",
+            "test_read": """
+                import values
+
+                def get_limit(module):
+                    return module.LIMIT
+
+                def test_read():
+                    assert get_limit(values) == 1
+            """,
+        }
+        result = self.changed(
+            local_remote, project, {"values": "LIMIT = 200\n"}, {"passed": 1}
+        )
+        result.assert_outcomes(failed=1)
+
+    def test_variable_that_pytest_reads(self, local_remote):
+        test_a = """
+            import pytest
+
+            pytestmark = pytest.mark.skipif(False, reason="")
+
+            def test_one():
+                pass
+
+            def test_two():
+                assert pytest
+        """
+        result = self.changed(
+            local_remote,
+            {"test_a": test_a},
+            {"test_a": test_a.replace("skipif(False", "skipif(True")},
+        )
+        result.assert_outcomes(skipped=2)
+
+    def test_function_registered_by_its_decorator(self, local_remote):
+        """Adding one concerns the tests that import the module, not only those that
+        execute a function of it."""
+        handlers = (
+            "from registry import register\n\n@register\ndef one():\n    return 1\n"
+        )
+        project = {
+            "registry": """
+                HANDLERS = []
+
+                def register(function):
+                    HANDLERS.append(function)
+                    return function
+            """,
+            "handlers": handlers,
+            "test_a": """
+                import handlers
+                from registry import HANDLERS
+
+                def test_count():
+                    assert len(HANDLERS) == 1
+
+                def test_run():
+                    assert handlers.one() == 1
+            """,
+            "test_b": "def test_unrelated():\n    pass\n",
+        }
+        added = handlers + "\n@register\ndef two():\n    return 2\n"
+        result = self.changed(
+            local_remote, project, {"handlers": added}, first={"passed": 3}
+        )
+        result.assert_outcomes(failed=1, passed=1)
+
+    def test_removed_function_that_is_still_imported(self, local_remote):
+        """The import of a removed function fails, also for a test that never
+        called it."""
+        used = "def used():\n    return 1\n"
+        project = {
+            "impl": used + "\ndef unused():\n    return 2\n",
+            "test_value": """
+                from impl import used, unused
+
+                def test_read():
+                    assert used() == 1
+            """,
+        }
+        result = self.changed(local_remote, project, {"impl": used}, {"passed": 1})
+        result.assert_outcomes(errors=1)
+
+    @pytest.mark.parametrize(
+        "impl, outcomes",
+        [
+            ("USED = 1\n", {"errors": 1}),
+            ("USED = 1\nLIMIT = 3\n", {}),
+        ],
+        ids=["removed", "changed"],
+    )
+    def test_name_that_only_another_function_reads(self, local_remote, impl, outcomes):
+        """The import of a name runs for every test of the module: it needs the name
+        to be there, and its value only where the name is read. The test executes
+        no line of `impl`."""
+        project = {
+            "impl": "USED = 1\nLIMIT = 2\n",
+            "lib": """
+                from impl import USED, LIMIT
+
+                def first():
+                    return USED
+
+                def second():
+                    return LIMIT
+            """,
+            "test_value": """
+                from lib import first
+
+                def test_read():
+                    assert first() == 1
+            """,
+        }
+        result = self.changed(local_remote, project, {"impl": impl}, {"passed": 1})
+        result.assert_outcomes(**outcomes)
+
+    def test_first_code_in_an_empty_module(self, local_remote):
+        """A file without statements has a global block too: its first code runs
+        the tests that import it."""
+        project = {
+            "pkg/__init__": "",
+            "pkg/impl": "value = 1\n",
+            "test_value": """
+                from pkg.impl import value
+                import pkg
+
+                def test_read():
+                    assert value == 1 and pkg
+            """,
+        }
+        result = self.changed(
+            local_remote,
+            project,
+            {"pkg/__init__": "from .impl import valu\n"},
+            {"passed": 1},
+        )
+        result.assert_outcomes(errors=1)
+
+
 class TestPytestReportHeader:
     def test_nocollect(self, testdir, test_a):
         result = testdir.runpytest_inprocess("--testmon-nocollect")
@@ -2230,6 +2600,9 @@ def test_git_shas_mocking_works(testdir, git_repo, mocker):
     assert len(read_source_sha_mock.mock_calls) == 2
 
 
+UNSKIPPED = "@pytest.mark.skipif(False, reason='')"
+
+
 class TestFunctionBlocks:
     """A change of a function's signature or decorators affects the tests that ran the function."""
 
@@ -2258,7 +2631,7 @@ class TestFunctionBlocks:
         [
             ("a=1", "a=2", {"failed": 1}),
             ("maxsize=1", "maxsize=2", {"passed": 1}),
-            ("@functools.lru_cache(maxsize=1)", "", {"passed": 1}),
+            ("@functools.lru_cache(maxsize=1)", "@functools.cache", {"passed": 1}),
         ],
     )
     def test_only_the_tests_running_the_function(
@@ -2289,8 +2662,10 @@ class TestFunctionBlocks:
         result = local_remote.runpytest_inprocess("--testmon")
         result.assert_outcomes(passed=1, skipped=1)
 
+        # Not removed: an import that nothing reads would change the global block.
         changepyfile(
-            local_remote.testdir, test_a=test_a.replace("@pytest.mark.skip", "")
+            local_remote.testdir,
+            test_a=test_a.replace("@pytest.mark.skip", UNSKIPPED),
         )
         result = local_remote.runpytest_inprocess("--testmon")
         result.assert_outcomes(
@@ -2560,12 +2935,12 @@ class TestFunctionBlocks:
 
         if base_file:
             changepyfile(
-                local_remote.testdir, base=base.replace("    @pytest.mark.skip\n", "")
+                local_remote.testdir, base=base.replace("@pytest.mark.skip", UNSKIPPED)
             )
         else:
             changepyfile(
                 local_remote.testdir,
-                test_a=(base + test_a).replace("    @pytest.mark.skip\n", ""),
+                test_a=(base + test_a).replace("@pytest.mark.skip", UNSKIPPED),
             )
         result = local_remote.runpytest_inprocess("--testmon")
         result.assert_outcomes(

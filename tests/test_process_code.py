@@ -9,7 +9,10 @@ from testmon.process_code import (
     Module,
     read_source_sha,
     match_fingerprint_source,
+    covered_blocks,
+    create_fingerprint,
     create_fingerprint_source,
+    root_fingerprint,
     get_source_sha,
     noncached_get_files_shas,
 )
@@ -395,12 +398,38 @@ class TestReadSrc:
         assert source is not None
 
 
-def changed_blocks(before, after):
-    """The names of the blocks of `before` that `after` no longer has."""
-    remaining = set(Module(after).checksums)
+WHOLE = ("names", "module")  # the kinds of the blocks that take the module as a whole
+
+
+def changed_blocks(before, after, filename=None, whole=False):
+    """The names of the blocks of `before` that `after` no longer has. Without `whole`,
+    the two blocks that take the module as a whole are left out: `<module>` changes
+    with any module-level code."""
+    before, after = textwrap.dedent(before), textwrap.dedent(after)
+    remaining = set(Module(after, filename=filename).checksums)
     return sorted(
-        block.name for block in Module(before).blocks if block.crc not in remaining
+        block.name
+        for block in Module(before, filename=filename).blocks
+        if block.crc not in remaining and (whole or block.kind not in WHOLE)
     )
+
+
+def block_names(module):
+    """The names of the blocks, without the two that take the module as a whole."""
+    return [block.name for block in module.blocks if block.kind not in WHOLE]
+
+
+def ranges(module):
+    """The line ranges of the blocks that have one: those of a name have none."""
+    return sorted(
+        (block.start, block.end)
+        for block in module.blocks
+        if block.kind not in ("name", "bound") + WHOLE
+    )
+
+
+def global_block(module):
+    return module.blocks[module.around[0]]
 
 
 class TestFunctionBlocks:
@@ -424,14 +453,15 @@ class TestFunctionBlocks:
             ("a=1", "a=2", ["one"]),
             ("return a", "return a + 1", ["one"]),
             ("maxsize=1", "maxsize=2", ["two"]),
-            ("@functools.lru_cache(maxsize=1)\n", "", ["two"]),
+            # nothing reads the import any more: it may be there for its effect
+            ("@functools.lru_cache(maxsize=1)\n", "", ["<global>", "two"]),
             ("b: int", "b: float", ["two"]),
             ("-> int", "-> float", ["two"]),
             ("def two", "async def two", ["two"]),
-            ("import functools", "import functools, os", ["<module>"]),
-            ("def one", "def uno", ["one"]),
+            ("import functools", "import functools, os", ["<global>"]),
+            ("def one", "def uno", ["<name one>", "one"]),
             ("def one", "def added():\n    pass\n\ndef one", []),
-            ("def one(a=1):\n    return a\n\n", "", ["one"]),
+            ("def one(a=1):\n    return a\n\n", "", ["<name one>", "one"]),
         ],
     )
     def test_what_a_change_touches(self, old, new, changed):
@@ -465,9 +495,9 @@ class TestFunctionBlocks:
     def test_where_the_name_stays(self, source, filename, stays):
         """A method, unless of a test class without bases; a special method; a hook or
         a fixture of a conftest.py."""
-        *functions, around = Module(source, filename=filename).blocks
-        assert ("def " in around.code) == stays
-        assert "def inner" not in "".join(block.code for block in [*functions, around])
+        module = Module(source, filename=filename)
+        assert ("def " in global_block(module).code) == stays
+        assert "def inner" not in "".join(block.code for block in module.blocks)
 
     def test_same_function_in_two_classes(self):
         module = Module(
@@ -481,8 +511,15 @@ class TestFunctionBlocks:
                     pass
             """
         )
-        assert [block.name for block in module.blocks] == ["A.run", "B.run", "<module>"]
-        assert len({block.crc for block in module.blocks}) == 3
+        assert [block.name for block in module.blocks] == [
+            "A.run",
+            "B.run",
+            "<names>",
+            "<global>",
+            "<decorators>",
+            "<module>",
+        ]
+        assert len({block.crc for block in module.blocks}) == 6
 
     def test_same_function_twice(self):
         source = """\
@@ -493,7 +530,7 @@ class TestFunctionBlocks:
                 def run():
                     return 1
             """
-        assert len({block.crc for block in Module(source).blocks}) == 3
+        assert len({block.crc for block in Module(source).blocks}) == 6
         fingerprint = create_fingerprint_source(source, {1, 2, 3})
         changed_first = source.replace("return 1", "return 2", 1)
         assert not match_fingerprint_source(changed_first, fingerprint)
@@ -518,22 +555,25 @@ class TestFunctionBlocks:
                 return 2
             """
         )
-        assert sorted((block.start, block.end) for block in module.blocks) == [
-            (1, 6),
+        assert ranges(module) == [
+            (1, 6),  # the global block
+            (1, 6),  # the decorator block
             (2, 3),
             (6, 6),
         ]
 
-    def test_decorated_first_statement_is_in_the_module_block(self):
-        fingerprint = create_fingerprint_source(
-            """\
+    def test_decorator_line_gives_no_function(self):
+        source = """\
             @decorator
             def one():
                 return 1
-            """,
-            {1},
-        )
-        assert len(fingerprint) == 1
+            """
+        module = Module(source)
+        assert [module.blocks[index].name for index in covered_blocks(module, {1})] == [
+            "<global>",
+            "<decorators>",
+            "<module>",
+        ]
 
     @pytest.mark.parametrize(
         "added, stays",
@@ -549,9 +589,9 @@ class TestFunctionBlocks:
     def test_name_stays_where_pytest_looks_it_up(self, added, stays):
         source = "import pytest\n\ndef test_one():\n    pass\n"
         changed = changed_blocks(source, source + "\n" + added)
-        assert ("<module>" in changed) == stays
+        assert bool({"<global>", "<decorators>"} & set(changed)) == stays
 
-    def test_fixture_keeps_its_decorators_around_it(self):
+    def test_fixture_decorators_are_in_the_decorator_block(self):
         source = textwrap.dedent(
             """\
             import pytest
@@ -564,7 +604,7 @@ class TestFunctionBlocks:
         changed = changed_blocks(
             source, source.replace("@pytest.fixture", "@pytest.fixture(autouse=True)")
         )
-        assert changed == ["<module>", "value"]
+        assert changed == ["<decorators>", "value"]
 
     def test_file_checksum_changes_with_an_added_function(self):
         source = "def test_one():\n    pass\n"
@@ -577,6 +617,379 @@ class TestFunctionBlocks:
         assert module.file_checksum in Module(source + "\n# a comment\n").checksums
 
 
+class TestNameBlocks:
+    """A module-level statement that only binds a name is a block of that name."""
+
+    SOURCE = """\
+        import os
+        from lib import helper, LIMIT as L
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            from lib import Kind
+
+        BASE = 5
+        DOUBLE = BASE * 2
+        first, second = 1, 2
+        total: int = 0
+        total += 1
+
+        def one(kind: Kind):
+            return helper(DOUBLE) + L + first + total + len(os.sep)
+
+        def two():
+            return second
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, changed",
+        [
+            ("BASE = 5", "BASE = 6", ["<name BASE>"]),
+            ("BASE * 2", "BASE * 3", ["<name DOUBLE>"]),
+            ("LIMIT as L", "OTHER as L", ["<name L>"]),
+            ("helper, ", "", ["<bound helper>", "<name helper>", "one"]),
+            # renamed: nothing reads the new name, so the global block has the import
+            (
+                "LIMIT as L",
+                "LIMIT as M",
+                ["<bound L>", "<global>", "<name L>", "one"],
+            ),
+            ("from lib import Kind", "from other import Kind", ["<name Kind>"]),
+            # No longer under TYPE_CHECKING: the name exists when the code runs. And
+            # nothing reads TYPE_CHECKING any more.
+            (
+                "if TYPE_CHECKING:\n    from lib import Kind",
+                "from lib import Kind",
+                ["<global>", "<name Kind>"],
+            ),
+            ("1, 2", "1, 3", ["<name first>", "<name second>"]),
+            ("total += 1", "total += 2", ["<name total>"]),
+            ("total += 1", "", ["<name total>"]),
+            ("BASE = 5", "BASE = 5\nADDED = 1", []),
+            ("BASE = 5", "BASE = 5\nimport sys", ["<global>"]),  # for its effect?
+            ("BASE = 5", "BASE = 5\nBASE = 6", ["<name BASE>"]),
+            ("def two", "def renamed", ["<name two>", "two"]),
+            # a name that one() reads starts to exist
+            ("BASE = 5", "BASE = 5\nlen = None", ["one"]),
+        ],
+    )
+    def test_what_a_change_touches(self, old, new, changed):
+        source = textwrap.dedent(self.SOURCE)
+        assert old in source
+        assert changed_blocks(source, source.replace(old, new)) == changed
+
+    def test_name_blocks_have_no_lines(self):
+        module = Module(self.SOURCE)
+        assert [module.blocks[i].kind for i in covered_blocks(module, {8, 9})] == [
+            "global",
+            "decorators",
+            "module",
+        ]
+
+    def test_import_needs_its_name_to_be_there(self):
+        """An import runs with the global code. What it names has to be there, also
+        when the tests of the module never read it: `<bound name>` says only that."""
+        source = """\
+            import effect
+            from lib import unused, used
+            LIMIT = 1
+
+            def one():
+                return unused
+
+            used()
+        """
+        module = Module(source)
+        blocks = {block.name: block for block in module.blocks}
+        assert global_block(module).reads.needs == [("lib", 0, "unused")]
+        assert blocks["<bound unused>"].reads.needs == [("lib", 0, "unused")]
+        assert blocks["<bound LIMIT>"].reads.needs == []
+        # `def one` is all its name block holds, and the global block holds `used`
+        assert "<bound one>" not in blocks and "<bound used>" not in blocks
+        assert changed_blocks(source, source.replace("= 1", "= 2")) == ["<name LIMIT>"]
+        assert create_fingerprint(module, {6}) == [
+            blocks[name].crc for name in ("one", "<global>", "<decorators>", "<module>")
+        ]
+
+    def test_statement_that_binds_two_names_is_in_both_blocks(self):
+        codes = {block.name: block.code for block in Module("a = b = 1\n").blocks}
+        assert codes["<name a>"].split("=", 1)[1] == codes["<name b>"].split("=", 1)[1]
+
+    def test_reads(self):
+        module = Module(self.SOURCE)
+        reads = {block.name: block.reads for block in module.blocks if block.reads}
+        assert reads["one"].names == {
+            "Kind",
+            "helper",
+            "DOUBLE",
+            "L",
+            "first",
+            "total",
+            "os",
+        }
+        assert reads["one"].attributes == {("os", "sep")}
+        assert reads["<name DOUBLE>"].names == {"BASE", "DOUBLE"}
+        assert reads["<name helper>"].imports == [("helper", "lib", 0, "helper")]
+        assert module.bound >= {"os", "L", "Kind", "BASE", "one", "two"}
+
+    def test_nested_function_reads_for_the_one_around_it(self):
+        source = """\
+            LIMIT = 1
+
+            def outer():
+                def inner():
+                    return LIMIT
+                return inner
+            """
+        outer, inner = (block.reads.names for block in Module(source).blocks[:2])
+        assert outer == inner == {"LIMIT"}
+
+    def test_parameter_is_a_read(self):
+        """A test requests a fixture by the name of a parameter."""
+        source = "from fixtures import client\n\ndef test_one(client):\n    pass\n"
+        module = Module(source)
+        assert "<name client>" in [block.name for block in module.blocks]
+        assert module.blocks[0].reads.names == {"client"}
+
+
+class TestGlobalBlock:
+    """The module-level code that is not a name statement, and the names it reads."""
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "class A:\n    limit = 1\n",
+            "print(1)\n",
+            "if debug:\n    LIMIT = 1\n",
+            "for item in (1, 2):\n    pass\n",
+            "from lib import *\n",
+            "from __future__ import annotations\n",
+            "__all__ = ['a']\n",
+            "config.limit = 1\n",
+            "config['limit'] = 1\n",
+            "LIMIT: int\n",  # binds nothing when the code runs
+            "import effect\n",  # nothing reads it
+            "if TYPE_CHECKING:\n    import lib\nelse:\n    lib = None\n",
+            # pytest reads these by their name, or collects them
+            "pytestmark = 1\n",
+            "pytest_plugins = ['a']\n",
+            "TestMachine = Machine.TestCase\n",
+            "test_alias = make_test()\n",
+        ],
+    )
+    def test_statement_is_global(self, source):
+        assert changed_blocks("", source) == ["<global>"]
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "LIMIT = 1\n",
+            "test_cases = [(1, 2), (3, 4)]\n",  # no test: a list
+            "def helper():\n    pass\n",
+            "if TYPE_CHECKING:\n    import lib\n",
+        ],
+    )
+    def test_statement_is_not_global(self, source):
+        assert changed_blocks("", source) == []
+
+    def test_name_that_global_code_reads(self):
+        source = """\
+            BASE = 1
+            LIMIT = BASE + 1
+            OTHER = 3
+
+            class Config:
+                limit = LIMIT
+            """
+        names = block_names(Module(source))
+        assert names == ["<name OTHER>", "<bound OTHER>", "<global>", "<decorators>"]
+        assert changed_blocks(source, source.replace("BASE = 1", "BASE = 2")) == [
+            "<global>"
+        ]
+
+    def test_order_of_a_held_name_and_the_code_that_reads_it(self):
+        source = "LIMIT = 1\nregister(LIMIT)\nLIMIT = 2\n"
+        swapped = "LIMIT = 1\nLIMIT = 2\nregister(LIMIT)\n"
+        assert changed_blocks(source, swapped) == ["<global>"]
+
+    def test_class_attribute_binds_no_module_level_name(self):
+        source = "name = 1\n\nclass A:\n    name = 2\n"
+        assert "<name name>" in [block.name for block in Module(source).blocks]
+
+    @pytest.mark.parametrize(
+        "filename, whole",
+        [
+            ("conftest.py", True),
+            ("app/urls.py", True),
+            ("app/settings.py", True),
+            ("app/test_settings.py", True),
+            ("app/settings/base.py", True),
+            ("app/models.py", False),
+        ],
+    )
+    def test_module_read_by_name_has_no_name_blocks(self, filename, whole):
+        source = "LIMIT = 1\n\ndef view():\n    pass\n"
+        changed = changed_blocks(source, source.replace("= 1", "= 2"), filename)
+        assert changed == (["<global>"] if whole else ["<name LIMIT>"])
+        removed = changed_blocks(source, "LIMIT = 1\n", filename)
+        assert ("<global>" in removed) == whole
+
+    def test_function_under_if_keeps_its_name(self):
+        """It has no name block, so the global block tells that the name is bound."""
+        source = "if fast:\n    def run():\n        pass\n"
+        module = Module(source)
+        assert "def run" in global_block(module).code
+        assert block_names(module) == ["run", "<global>", "<decorators>"]
+
+    def test_file_without_statements(self):
+        for source in ("", "# a comment\n"):
+            module = Module(source)
+            assert [block.name for block in module.blocks] == [
+                "<names>",
+                "<global>",
+                "<decorators>",
+                "<module>",
+            ]
+            assert global_block(module).code == ""
+            assert len({block.crc for block in module.blocks}) == 4
+        assert changed_blocks("", "# a comment\n") == []
+
+    def test_syntax_error_has_no_blocks(self):
+        assert Module("def (:\n").blocks == []
+        assert root_fingerprint(Module("def (:\n")) == []
+
+
+class TestWholeModuleBlocks:
+    """Two blocks take the module as a whole. `<names>` lists the names it binds, for
+    the code that reads a name through a star import of it. `<module>` is all its
+    module-level code, for the tests that executed a line in the file."""
+
+    SOURCE = """\
+        import os
+        LIMIT = 1
+        VALUE = LIMIT
+        LIMIT = 2
+        _private = 3
+
+        def one():
+            return VALUE
+
+        class Config:
+            pass
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, changed",
+        [
+            # the order of two assignments is in no other block
+            ("VALUE = LIMIT\nLIMIT = 2", "LIMIT = 2\nVALUE = LIMIT", ["<module>"]),
+            ("LIMIT = 2", "LIMIT = 3", ["<module>", "<name LIMIT>"]),
+            ("import os", "import os, sys", ["<global>", "<module>", "<names>"]),
+            ("pass", "limit = 1", ["<global>", "<module>"]),
+            # a function is not module-level code, and neither is its name
+            ("return VALUE", "return VALUE + 1", ["one"]),
+            ("def one", "def added():\n    pass\n\ndef one", ["<names>"]),
+            # a star import does not give a private name
+            ("_private = 3", "_private = 3\n_other = 4", ["<module>"]),
+        ],
+    )
+    def test_what_a_change_touches(self, old, new, changed):
+        source = textwrap.dedent(self.SOURCE)
+        assert old in source
+        after = source.replace(old, new)
+        assert changed_blocks(source, after, whole=True) == changed
+
+    def test_all_decides_what_a_star_import_gives(self):
+        source = "__all__ = ['one']\none = 1\n_two = 2\n"
+        exported = source.replace("['one']", "['one', '_two']")
+        assert "<names>" in changed_blocks(source, exported, whole=True)
+        assert "<names>" in changed_blocks(source, source + "_three = 3\n", whole=True)
+
+    def test_module_block_is_for_the_tests_that_executed_the_file(self):
+        """A module that is only imported gives the global and the decorator block."""
+        module = Module(self.SOURCE)
+        assert [module.blocks[i].kind for i in covered_blocks(module, {1})] == [
+            "global",
+            "decorators",
+            "module",
+        ]
+        assert [module.blocks[i].kind for i in module.around] == [
+            "global",
+            "decorators",
+        ]
+        assert covered_blocks(module, set()) == ()
+
+    def test_annotation_without_value_binds_nothing(self):
+        """The import of the name fails, so its bound block has to go."""
+        assert changed_blocks("LIMIT = 1\n", "LIMIT: int\n") == [
+            "<bound LIMIT>",
+            "<global>",
+            "<name LIMIT>",
+        ]
+        assert "<bound LIMIT>" in block_names(Module("LIMIT: int = 1\n"))
+
+
+class TestDecoratorBlock:
+    """The decorators that may register a function, for the tests that never run it."""
+
+    SOURCE = """\
+        import functools
+        import pytest
+        from app import app
+
+        @app.route("/one")
+        def one():
+            return 1
+
+        @functools.wraps(one)
+        @pytest.mark.skip
+        def two():
+            return 2
+
+        class Views:
+            @property
+            def three(self):
+                return 3
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, changed",
+        [
+            ('"/one"', '"/uno"', ["<decorators>", "one"]),
+            ('@app.route("/one")\n', "", ["<decorators>", "one"]),
+            ("def one", "def uno", ["<decorators>", "<name one>", "one", "two"]),
+            ("return 1", "return 11", ["one"]),
+            # held to be harmless: they act when the function is called
+            ("@functools.wraps(one)\n", "", ["<global>", "two"]),
+            ("@pytest.mark.skip\n", "", ["<global>", "two"]),
+            ("    @property\n", "", ["Views.three"]),
+            (
+                "@property",
+                "@app.route('/three')",
+                ["<decorators>", "Views.three"],
+            ),
+            (
+                "class Views",
+                "@app.route('/new')\ndef new():\n    pass\n\nclass Views",
+                ["<decorators>"],
+            ),
+        ],
+    )
+    def test_what_a_change_touches(self, old, new, changed):
+        source = textwrap.dedent(self.SOURCE)
+        assert old in source
+        assert changed_blocks(source, source.replace(old, new)) == changed
+
+    def test_first_registering_decorator_changes_the_block(self):
+        source = "def one():\n    pass\n"
+        assert changed_blocks(source, "@register\n" + source) == ["<decorators>", "one"]
+
+    def test_name_that_a_decorator_reads_is_global(self):
+        names = [block.name for block in Module(self.SOURCE).blocks]
+        assert "<name app>" not in names
+        assert "<name functools>" in names
+
+
 class TestCodeToBlocks:
     def test_simple_function(self):
         m = Module(
@@ -586,10 +999,7 @@ class TestCodeToBlocks:
 
                 assert add(1, 2) == 3"""
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 4),
-            (2, 3),
-        ]
+        assert ranges(m) == [(1, 4), (1, 4), (2, 3)]
 
     def test_two_functions(self):
         m = Module(
@@ -603,11 +1013,7 @@ class TestCodeToBlocks:
                 assert add(1, 2) == 3
             """
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 7),
-            (2, 3),
-            (5, 6),
-        ]
+        assert ranges(m) == [(1, 7), (1, 7), (2, 3), (5, 6)]
 
     def test_class_with_one_method(self):
         m = Module(
@@ -617,10 +1023,7 @@ class TestCodeToBlocks:
                     return a + b
             """
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 3),
-            (3, 3),
-        ]
+        assert ranges(m) == [(1, 3), (1, 3), (3, 3)]
 
     def test_class_with_one_method_modified(self):
         m = Module(
@@ -629,10 +1032,7 @@ class TestCodeToBlocks:
                 def add(self, a, b):
                     return a - b"""
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 3),
-            (3, 3),
-        ]
+        assert ranges(m) == [(1, 3), (1, 3), (3, 3)]
 
     def test_class_with_two_methods(self):
         m = Module(
@@ -643,11 +1043,7 @@ class TestCodeToBlocks:
                 def subtract(self, a, b):
                     return a - b"""
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 5),
-            (3, 3),
-            (5, 5),
-        ]
+        assert ranges(m) == [(1, 5), (1, 5), (3, 3), (5, 5)]
 
     def test_class_with_two_methods_one_modified(self):
         m = Module(
@@ -659,11 +1055,7 @@ class TestCodeToBlocks:
                         return a - b - 1
                         """
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 5),
-            (3, 3),
-            (5, 5),
-        ]
+        assert ranges(m) == [(1, 5), (1, 5), (3, 3), (5, 5)]
 
     def test_class_with_renamed_method(self):
         m = Module(
@@ -674,11 +1066,7 @@ class TestCodeToBlocks:
                     def subtract(self, a, b):
                         return a - b"""
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (1, 5),
-            (3, 3),
-            (5, 5),
-        ]
+        assert ranges(m) == [(1, 5), (1, 5), (3, 3), (5, 5)]
 
     def test_match_case(self):
         m = Module(
@@ -693,12 +1081,7 @@ class TestCodeToBlocks:
                             print("46")
             """
         )
-        assert sorted([(b.start, b.end) for b in m.blocks]) == [
-            (2, 9),
-            (3, 9),
-            (6, 6),
-            (9, 9),
-        ]
+        assert ranges(m) == [(1, 9), (1, 9), (3, 9), (6, 6), (9, 9)]
 
 
 class TestModule:

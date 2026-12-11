@@ -187,21 +187,38 @@ class TestConcurrentRuns:
         assert sorted(db.determine_tests(exec_id, {})["affected"]) == BOTH
 
 
-class TestEmptyModule:
-    """A module without blocks gives an empty fingerprint, and so does one with a syntax
-    error: a change of it affects its tests, as nothing tells the two apart."""
+class TestModuleWithoutBlocks:
+    """A file with a syntax error has no blocks and gives an empty fingerprint: any
+    change of it affects its tests."""
 
     def test_comment_added(self, db, exec_id):
-        commented = "# a comment\n"
+        broken = "def (:\n"
+        commented = "# a comment\n" + broken
+        record(db, exec_id, "test_e.py::test_e", broken, line=1, filename="broken.py")
+        db.finish_execution(exec_id)
+
+        changed = start_run(db, exec_id, commented, filename="broken.py")
+        assert changed == (["broken.py"], ["test_e.py::test_e"])
+        record(
+            db, exec_id, "test_e.py::test_e", commented, line=1, filename="broken.py"
+        )
+        db.finish_execution(exec_id)
+
+        assert start_run(db, exec_id, commented, filename="broken.py") == ([], [])
+
+
+class TestEmptyModule:
+    """A module without statements has a global block: a test depends on it, a comment
+    changes nothing, the first code does."""
+
+    def test_comment_and_code_added(self, db, exec_id):
         record(db, exec_id, "test_e.py::test_e", "", line=1, filename="empty.py")
         db.finish_execution(exec_id)
 
-        changed = start_run(db, exec_id, commented, filename="empty.py")
+        changed = start_run(db, exec_id, "# a comment\n", filename="empty.py")
+        assert changed == (["empty.py"], [])
+        changed = start_run(db, exec_id, "import effect\n", filename="empty.py")
         assert changed == (["empty.py"], ["test_e.py::test_e"])
-        record(db, exec_id, "test_e.py::test_e", commented, line=1, filename="empty.py")
-        db.finish_execution(exec_id)
-
-        assert start_run(db, exec_id, commented, filename="empty.py") == ([], [])
 
 
 @pytest.mark.usefixtures("f_and_g")
