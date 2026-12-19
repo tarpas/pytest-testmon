@@ -3097,45 +3097,31 @@ while_running_condition = Condition()
 
 
 class TestmonCollect:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="on a new DB files are fingerprinted after the run, so a change made while the "
-        "tests execute becomes the baseline and is missed by the next run",
-    )
-    def test_change_while_running_no_data(self, testdir):
-        def make_second_version(condition):
-            with condition:
-                condition.wait()
-                t = testdir.makepyfile(test_a=test_template.replace("$r", "2 == 3"))
-                t.setmtime(2640053809)
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_change_while_running_no_data(self, testdir, tracked):
+        # Simulate an editor saving the next version while pytest imports the first.
+        testdir.makepyfile(
+            test_a="""
+            from pathlib import Path
 
-        test_template = """
-                import tests.test_testmon
+            Path(__file__).write_text("def test_1(): assert 2 == 3")
 
-                with tests.test_testmon.while_running_condition:
-                    tests.test_testmon.while_running_condition.notify()
-
-                def test_1():
-                    assert $r
-            """
-
-        testdir.makepyfile(test_a=test_template.replace("$r", "1 == 1"))
-        thread = Thread(
-            target=make_second_version, args=(while_running_condition,)
-        )  # wait for the
-        # test execution and change test_a.py to version 2
-        thread.start()
-        testdir.runpytest_inprocess(
-            "--testmon",
+            def test_1():
+                assert 1 == 1
+        """
         )
-        thread.join()
+        if tracked:
+            testdir.run("git", "init", ".")
+            testdir.run("git", "add", "test_a.py")
 
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    def test_invalid_source_encoding(self, testdir):
+        testdir.makepyfile(test_bad="# coding: does_not_exist")
         result = testdir.runpytest_inprocess("--testmon")
-        result.stdout.fnmatch_lines(
-            [
-                "*1 failed*",
-            ]
-        )
+        result.assert_outcomes(errors=1)
+        assert result.ret == pytest.ExitCode.INTERRUPTED
 
     def test_change_while_running_with_data(self, testdir):
         def make_third_version(condition):
