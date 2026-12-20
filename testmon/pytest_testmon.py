@@ -18,12 +18,14 @@ from _pytest.config import ExitCode, Config
 from _pytest.terminal import TerminalReporter
 
 from testmon.configure import TmConf
+from testmon.process_code import git_blob_sha, read_bytes
 
 from testmon.testmon_core import (
     TestmonCollector,
     eval_environment,
     TestmonData,
     home_file,
+    RemoteDB,
     own_line,
     TestmonException,
     get_test_execution_class_name,
@@ -422,15 +424,28 @@ class TestmonCollect:
 
     @pytest.hookimpl(trylast=True, hookwrapper=True)
     def pytest_make_collect_report(self, collector):  # pylint: disable=unused-argument
+        module = None
         if (
             self.testmon_data is not None
             and isinstance(collector, pytest.Module)
             and collector.path.suffix == ".py"
             and not collector.config.option.collectonly
         ):
-            self._snapshot_module(collector.path, collector.config.rootpath)
+            module = self._snapshot_module(collector.path, collector.config.rootpath)
         outcome = yield
         self.raw_test_names.extend(found_tests(outcome))
+        if module is not None and not isinstance(self.testmon_data.db, RemoteDB):
+            # A package initializer can run between our snapshot and pytest
+            # reading the test module. Neither version is safe to cache then.
+            try:
+                data = read_bytes(collector.path)
+            except OSError:
+                data = None
+            if data is None or (
+                module.fs_fsha != git_blob_sha(data)
+                and module.fs_fsha != git_blob_sha(data.replace(b"\r\n", b"\n"))
+            ):
+                self.testmon_data.changed_during_collection.add(module.filename)
 
     def _snapshot_module(self, path, root):
         # Keep the source pytest is about to import. An edit during collection
@@ -445,6 +460,7 @@ class TestmonCollect:
             )
             if module is not None:
                 _ = module.source_code  # Git-tracked files are read lazily.
+                return module
         except (OSError, SyntaxError, UnicodeError, LookupError):
             # Let pytest report unreadable files and invalid source encodings.
             pass

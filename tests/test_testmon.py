@@ -3097,6 +3097,23 @@ while_running_condition = Condition()
 
 
 class TestmonCollect:
+    def test_edit_before_importing_test_module(self, testdir):
+        package = testdir.mkdir("example_package")
+        module = package.join("test_amount.py")
+        failing = "def test_amount(): assert 2 + 3 == 60"
+        module.write(failing)
+        package.join("__init__.py").write(
+            "from pathlib import Path\n"
+            "if Path('pending').exists():\n"
+            "    Path('pending').replace('example_package/test_amount.py')\n"
+        )
+        testdir.tmpdir.join("pending").write("def test_amount(): assert 2 + 3 == 5")
+        testdir.makepyfile(test_control="def test_control(): pass")
+
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+        module.write(failing)
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
     @pytest.mark.parametrize("tracked", [False, True])
     def test_change_while_running_no_data(self, testdir, tracked):
         # Simulate an editor saving the next version while pytest imports the first.
