@@ -59,7 +59,8 @@ from testmon.stores import (  # pylint: disable=unused-import
 
 # Bump when results from an earlier collector can lack a required dependency.
 # 2: name blocks. A test depends on the blocks of the names it reads, also in other modules.
-FINGERPRINT_VERSION = 2
+# 3: files changed during collection may have results for code that never ran.
+FINGERPRINT_VERSION = 3
 
 TEST_BATCH_SIZE = 250
 
