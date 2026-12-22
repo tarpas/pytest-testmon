@@ -5,6 +5,9 @@ venv/
 *.so
 
 # Packages
+pytest_testmon-*.whl
+pytest_testmon_stable-*.whl
+pytest_testmon-*.tar.gz
 *.egg
 *.egg-info
 dist
