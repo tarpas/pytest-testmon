@@ -1,8 +1,7 @@
-"""Install a private copy of a release or working-tree wheel into the current env."""
+"""Build a selector from a wheel or install one from the working tree."""
 
 import argparse
 import ast
-import configparser
 import re
 import subprocess
 import sys
@@ -104,17 +103,15 @@ def build_selector(original):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "source", nargs="?", default="release", choices=("release", "head")
-    )
+    parser.add_argument("source", help="head to install, or a wheel path to build only")
     args = parser.parse_args()
+    if args.source != "head":
+        print(build_selector(Path(args.source)))
+        return
+
     pip = [sys.executable, "-m", "pip"]
     with tempfile.TemporaryDirectory() as temp:
         project = Path(__file__).resolve().parents[1]
-        if args.source == "release":
-            config = configparser.ConfigParser(interpolation=None)
-            config.read(project / "tox.ini", encoding="utf-8")
-            project = "pytest-testmon==" + config["dogfood"]["release"]
         subprocess.run([*pip, "wheel", "--no-deps", "-w", temp, project], check=True)
         (original,) = Path(temp).glob("*.whl")
         selector = build_selector(original)

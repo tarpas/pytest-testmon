@@ -55,7 +55,8 @@ dev = [
     "tox",
     "tox-gh-actions",
     "pre-commit",
-    # Used by dogfood/install_selector.py in the standalone client environment.
-    "pip",
-    "wheel",
+    { include-group = "selector" },
+]
+selector = [
+    "pytest-testmon-stable @ https://github.com/tarpas/pytest-testmon/releases/download/v2.4.3b4/pytest_testmon_stable-2.4.3b4%2Bstable-py3-none-any.whl",
 ]
