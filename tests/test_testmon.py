@@ -3834,6 +3834,27 @@ class TestPrioritization:
             ]
         )
 
+    def test_noselect_runs_failed_tests_first(self, testdir):
+        testdir.makepyfile(
+            test_m="""
+                import time
+                def test_a():
+                    pass
+
+                def test_b():
+                    time.sleep(.2)
+                    assert False
+
+                def test_c():
+                    pass
+            """
+        )
+        testdir.runpytest_inprocess("--testmon")
+        result = testdir.runpytest_inprocess("--testmon-noselect", "-v")
+        ran = [line for line in result.stdout.lines if line.startswith("test_m.py::")]
+        assert len(ran) == 3
+        assert ran[0].startswith("test_m.py::test_b FAILED")
+
     def test_noselect_ignore_collect(self, testdir):
         testdir.makepyfile(
             test_m1="""
