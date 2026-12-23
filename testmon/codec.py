@@ -237,7 +237,6 @@ def question_columns(  # pylint: disable=too-many-arguments
     *,
     base=None,
     blocks=None,
-    budget=None,
     client=None,
     collect=(),
     run=None,
@@ -257,8 +256,6 @@ def question_columns(  # pylint: disable=too-many-arguments
         columns.update(blocks_columns(blocks, prefix="block_"))
     if collect:
         columns["collect"] = pack_strings(sorted(collect))
-    if budget is not None:
-        columns["budget_ms"] = int(budget * 1000)
     if client:
         columns["client"] = client
     if run:

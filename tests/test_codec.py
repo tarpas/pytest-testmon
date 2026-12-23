@@ -126,7 +126,6 @@ def test_question():
             ("default", "3.13.1", "pytest 8.3"),
             files,
             blocks={"a.py": [1, -2, 3], "test_a.py": None},
-            budget=7.5,
             client="3.0.0",
             collect={"test_a.py"},
             run="0123456789abcdef",
@@ -140,7 +139,7 @@ def test_question():
         path: list(checksums)
         for path, checksums in codec.blocks_from(question, prefix="block_").items()
     } == {"a.py": [1, -2, 3], "test_a.py": []}
-    assert question["budget_ms"] == 7500
+    assert "budget_ms" not in question
     assert codec.unpack_strings(question["collect"]) == ["test_a.py"]
     assert question["run"] == "0123456789abcdef"
 

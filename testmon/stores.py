@@ -55,7 +55,7 @@ REMOTE_ERRORS = (
     EOFError,
 )
 
-PLAN_BUDGET = 15  # seconds a run waits for its plan before it uses .testmondata
+PLAN_TIMEOUT = 15  # socket timeout in seconds for each plan or refine call
 EXIT_BUDGET = 10  # seconds a run waits at its end for the facts to be handed over
 NO_PLAN_EXIT_BUDGET = 1  # the same, when the server gave no plan and took no fact
 BATCH_BYTES = 128 * 1024  # a batch of facts is sent when its columns have this much
@@ -496,7 +496,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
         self.run = os.urandom(8).hex()  # the id of the run; the client makes it
         self.state = State(datafile + STATE_SUFFIX)
         self._proxy = proxy
-        self._asker = connect("q", PLAN_BUDGET) if connect else proxy
+        self._asker = connect("q", PLAN_TIMEOUT) if connect else proxy
         self.sender = Sender(
             self.run,
             (lambda: connect("w", None)) if connect else (lambda: proxy),
@@ -522,7 +522,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
         for a better plan.
 
         Raises NotSupported for a server without protocol 2, and what the connection
-        raises if no plan comes within PLAN_BUDGET.
+        raises if the first call times out. Refinement gets a fresh timeout.
         """
         started = time.monotonic()
         self.environment, self.metadata = question.environment, question.metadata
@@ -542,10 +542,10 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             if self.base is not None and self.base.get(path) != codec.version_key(fsha)
         ]
         blocks_of = set(changed if len(changed) <= BLOCKS_UP_FRONT else ())
-        plan = self._ask(blocks_of, started)
+        plan = self._ask(blocks_of)
         if plan.unknown_base:
             self.base = None
-            plan = self._ask(blocks_of, started)
+            plan = self._ask(blocks_of)
         if not plan.complete:
             # Safe as it is: what the server could not judge is to run. With the blocks
             # it asks for, and the files it misses, less is.
@@ -557,7 +557,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
                     more.add(path)
             if more:
                 try:
-                    plan = self._refine(plan.ticket, more, blocks_of, started)
+                    plan = self._refine(plan.ticket, more, blocks_of)
                 except REMOTE_ERRORS as exc:
                     logger.debug("%r: the first plan of testmon.net is used", exc)
         self.answer = plan
@@ -575,10 +575,9 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             path: codec.version_key(fsha) for path, fsha in self.fshas.items()
         }
 
-    def _call(self, method, *arguments, started):
-        remaining = max(1.0, PLAN_BUDGET - (time.monotonic() - started))
+    def _call(self, method, *arguments):
         if isinstance(self._asker, xmlrpc.client.ServerProxy):
-            self._asker("transport").timeout = remaining
+            self._asker("transport").timeout = PLAN_TIMEOUT
         try:
             return getattr(self._asker, method)(*arguments)
         except xmlrpc.client.Fault as fault:
@@ -601,7 +600,7 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             # Not what a plan looks like: as good as no answer.
             raise xmlrpc.client.ResponseError(repr(exc)) from exc
 
-    def _ask(self, blocks_of, started):
+    def _ask(self, blocks_of):
         blocks, checkout = self._blocks(blocks_of)
         self.checkout = checkout
         question = codec.question_columns(
@@ -609,16 +608,13 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
             checkout,
             base=self.base,
             blocks=blocks,
-            budget=max(1.0, PLAN_BUDGET - (time.monotonic() - started)),
             client=TESTMON_VERSION,
             collect=self._collect,
             run=self.run,
         )
-        return self._taken(
-            self._call("plan", question, started=started), checkout, blocks
-        )
+        return self._taken(self._call("plan", question), checkout, blocks)
 
-    def _refine(self, ticket, more, blocks_of, started):
+    def _refine(self, ticket, more, blocks_of):
         """The plan again, with the blocks of the files in `more`. The server kept the
         question under `ticket`, so only the evidence goes: the blocks, and the
         files that the question did not name or named with another content."""
@@ -634,14 +630,14 @@ class RemoteStore:  # pylint: disable=too-many-instance-attributes
                 blocks=blocks,
             )
             plan = self._taken(
-                self._call("refine", ticket, evidence, started=started),
+                self._call("refine", ticket, evidence),
                 checkout,
                 blocks,
             )
             if not plan.unknown_ticket:
                 return plan
         # The server does not have the question any more: all of it again.
-        return self._ask(blocks_of | more, started)
+        return self._ask(blocks_of | more)
 
     def report(self, facts):
         for fact in facts:
