@@ -419,6 +419,8 @@ class TestmonCollect:
         self.raw_test_names = []
         self.cov_plugin = cov_plugin
         self._sessionstarttime = time.time()
+        if self._running_as == "controller":
+            self.testmon_data.source_tree.recording_since = self._sessionstarttime
 
     @pytest.hookimpl(trylast=True, hookwrapper=True)
     def pytest_make_collect_report(self, collector):  # pylint: disable=unused-argument
@@ -438,6 +440,25 @@ class TestmonCollect:
                 retain=set(self.raw_test_names),
                 complete=not any("::" in arg for arg in config.args),
             )
+
+    def pytest_collection_finish(self, session):
+        """Keep the source imported by selected tests before running them.
+
+        Coverage batches can arrive long after a helper was imported. Use
+        the same source cache as fingerprinting and keep Git reads lazy
+        for everything outside the selected tests' imports.
+        """
+        if (
+            not session.items
+            or session.config.option.collectonly
+            or self._running_as != "single"
+        ):
+            return
+        tree = self.testmon_data.source_tree
+        tree.recording_since = self._sessionstarttime
+        self.testmon.import_graph.snapshot_imports(
+            {home_file(item.nodeid) for item in session.items}
+        )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument

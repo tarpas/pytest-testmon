@@ -634,6 +634,83 @@ class TestSourceTree:
         assert module.source_code == "a = 1\n"
         assert module.fs_fsha == from_git
 
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_helper_edited_during_test(self, testdir, tracked):
+        helper = testdir.makepyfile(helper="def value(): return 1")
+        testdir.makepyfile(
+            test_helper="""
+            import os
+            from pathlib import Path
+            from helper import value
+
+            def test_value():
+                assert value() == 1
+                path = Path("helper.py")
+                old = path.stat()
+                path.write_text("def value(): return 22")
+                os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+            def test_unrelated():
+                pass
+            """
+        )
+        if tracked:
+            testdir.run("git", "init", "-q")
+            testdir.run("git", "add", "helper.py")
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=2)
+        assert "return 22" in helper.read()
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
+    @pytest.mark.parametrize("warm_git", [False, True])
+    def test_helper_first_imported_inside_test(self, testdir, monkeypatch, warm_git):
+        testdir.makepyfile(helper="def value(): return 1")
+        testdir.makepyfile(
+            test_lazy="""
+            import os
+            from pathlib import Path
+
+            def test_lazy():
+                from helper import value
+                assert value() == 1
+                if os.environ.get("EDIT_HELPER"):
+                    path = Path("helper.py")
+                    old = path.stat()
+                    path.write_text("def value(): return 22")
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            """,
+            test_other="def test_other(): pass",
+        )
+        if warm_git:
+            testdir.run("git", "init", "-q")
+            testdir.run("git", "add", "helper.py")
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=2)
+        with monkeypatch.context() as env:
+            env.setenv("EDIT_HELPER", "1")
+            testdir.runpytest_subprocess("--testmon-noselect").assert_outcomes(passed=2)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
+    def test_helper_rewritten_before_first_import(self, testdir, monkeypatch):
+        # Merely seeing the import in the test source does not tell us which
+        # version it executed. Do not credit a pass to the pre-import bytes.
+        helper = testdir.makepyfile(helper="ANSWER = 0")
+        testdir.makepyfile(
+            test_first="""
+            from pathlib import Path
+            import os
+
+            def test_value():
+                if os.environ.get("REWRITE_HELPER"):
+                    Path("helper.py").write_text("ANSWER = 42")
+                from helper import ANSWER
+                assert ANSWER == 42
+            """
+        )
+        with monkeypatch.context() as env:
+            env.setenv("REWRITE_HELPER", "1")
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        helper.write("ANSWER = 0")
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
     def test_file_edited_while_the_run_starts(self, testdir, git_repo, monkeypatch):
         passing, failing = "def f():\n    return 1\n", "def f():\n    return 22\n"
         testdir.makepyfile(a=passing)

@@ -185,6 +185,35 @@ class ImportGraph:
             self._dependencies[filename] = found
         return self._dependencies[filename]
 
+    def snapshot_imports(self, test_files):
+        """Keep selected tests' helper sources for the subsequent coverage batches."""
+        pending = set()
+        for filename in test_files:
+            for dep in self.dependencies(filename):
+                self.source_tree.get_file(dep)
+
+            # An import inside a test need not be in sys.modules yet. A matching
+            # source at the project root can be captured without importing it.
+            # This never adds a dependency: nodes_imports resolves actual imports.
+            if filename in self._names:
+                for module, level, _ in self._parse(filename)[0]:
+                    name = absolute(module, level, self._names[filename])
+                    if name and name not in sys.modules:
+                        pending.add(name.replace(".", "/") + ".py")
+
+        if not pending:
+            return
+        root = Path(self.rootdir).resolve()
+        for filename in pending:
+            path = root / filename
+            try:
+                if path.is_file() and path.resolve().is_relative_to(root):
+                    # The file may change before the import actually executes.
+                    self.source_tree.get_file(filename, digest_only=True)
+            except (OSError, SyntaxError, UnicodeError, LookupError):
+                # This import might never execute.
+                continue
+
     def nodes_imports(self, nodes_files_lines):
         """For each test: the files imported by the files it executed, in which
         it executed nothing itself."""

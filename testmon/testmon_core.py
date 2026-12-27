@@ -8,6 +8,7 @@ import random
 import sys
 import sysconfig
 import textwrap
+import time
 from base64 import b64encode
 from contextlib import contextmanager
 from functools import lru_cache
@@ -58,7 +59,8 @@ from testmon.stores import (  # pylint: disable=unused-import
 
 # Bump when results from an earlier collector can lack a required dependency.
 # 2: name blocks. A test depends on the blocks of the names it reads, also in other modules.
-FINGERPRINT_VERSION = 2
+# 3: older runs could credit passing tests to a helper edited during the run.
+FINGERPRINT_VERSION = 3
 
 TEST_BATCH_SIZE = 250
 
@@ -110,15 +112,25 @@ class SourceTree:
         self.rootdir = rootdir
         self.packages = packages
         self.cache: dict = {}
+        self.recording_since = None  # selection may ask for a digest alone
+        # During recording, a version first seen after an edit cannot certify a test.
+        self.changed_during_run = set()
 
-    def get_file(self, filename):
+    def get_file(self, filename, *, digest_only=False):
         if filename not in self.cache:
             code, fsha = get_source_sha(directory=self.rootdir, filename=filename)
             if fsha:
                 try:
                     fs_mtime = os.path.getmtime(os.path.join(self.rootdir, filename))
+                    # Late imports (including those on a worker) can be new
+                    # to both Git and the database when a batch arrives.
+                    if (
+                        self.recording_since is not None
+                        and self.recording_since <= fs_mtime <= time.time()
+                    ):
+                        self.changed_during_run.add(filename)
                     self.cache[filename] = Module(
-                        source_code=code,
+                        source_code=None if digest_only else code,
                         mtime=fs_mtime,
                         ext=filename.rsplit(".", 1)[1],
                         fs_fsha=fsha,
@@ -129,7 +141,20 @@ class SourceTree:
                     self.cache[filename] = None
             else:
                 self.cache[filename] = None
-        return self.cache[filename]
+        module = self.cache[filename]
+        if (
+            self.recording_since is not None
+            and not digest_only
+            and module is not None
+            and module._source_code is None
+        ):
+            # Git (or the remote checkout cache) provided only a digest. Loading
+            # source may replace it, even when the mtime didn't move.
+            before = module.fs_fsha
+            _ = module.source_code
+            if module.fs_fsha != before:
+                self.changed_during_run.add(filename)
+        return module
 
 
 @lru_cache(maxsize=1000)
@@ -583,16 +608,26 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
                 module = self.source_tree.get_file(filename)
                 if module:
                     self._depend(checksums, filename, module.around)
-            deps_n_outcomes: DepsNOutcomes = {
-                "deps": [
-                    self._record(filename, checksums.pop(filename))
-                    for filename in executed
-                ]
-            }
-            if checksums:
-                deps_n_outcomes["dependency_set"] = self.dependency_set(
-                    checksums, sets_by_key
-                )
+            # Never attach an uncertain dependency to a shared dependency set.
+            # Keep the outcome but make this test run again.
+            deps_n_outcomes: DepsNOutcomes
+            if (
+                self.source_tree.changed_during_run
+                and not self.source_tree.changed_during_run.isdisjoint(checksums)
+                and is_python_file(home_file(context))
+            ):
+                deps_n_outcomes = not_run_yet([context])[context]
+            else:
+                deps_n_outcomes = {
+                    "deps": [
+                        self._record(filename, checksums.pop(filename))
+                        for filename in executed
+                    ]
+                }
+                if checksums:
+                    deps_n_outcomes["dependency_set"] = self.dependency_set(
+                        checksums, sets_by_key
+                    )
 
             deps_n_outcomes.update(process_result(reports.get(context, {})))
             deps_n_outcomes["forced"] = self.is_stable(context)
