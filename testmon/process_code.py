@@ -421,6 +421,9 @@ class Module:  # pylint: disable=too-many-instance-attributes
         self.fs_fsha = (
             fs_fsha or bytes_to_string_and_fsha(bytes(source_code, "utf-8"))[1]
         )
+        # A later lazy read may replace the digest Git reported at selection.
+        self.initial_fsha = self.fs_fsha
+        self.content_fsha = self.fs_fsha
         self.ext = ext
 
     def dump_and_block(self, node, end, scope="", named=False):
@@ -796,6 +799,38 @@ class Module:  # pylint: disable=too-many-instance-attributes
             self._blocks_by_line = by_line
         return self._blocks_by_line
 
+    def matches_digest(self, digest):
+        # Workers read normalized content without consulting the Git index.
+        # The index may instead contain the hash of the original CRLF bytes.
+        return (
+            self.fs_fsha is not None
+            and self.fs_fsha == self.initial_fsha
+            and digest in (self.fs_fsha, self.content_fsha)
+        )
+
+    def disk_changes(self):
+        """None for unchanged source, otherwise the new checksums, if available.
+
+        A digest-only entry must read its source anyway. If it disagrees with
+        the digest there are no original blocks to compare against.
+        """
+        if self._source_code is None:
+            before = self.fs_fsha
+            _ = self.source_code
+            return None if self.fs_fsha == before else frozenset()
+
+        raw = read_bytes(Path(self.rootdir) / self.filename)
+        if raw is None:
+            return frozenset()
+        if self.fs_fsha == git_blob_sha(raw) or (
+            b"\r\n" in raw and self.fs_fsha == git_blob_sha(raw.replace(b"\r\n", b"\n"))
+        ):
+            return None
+        source, _ = bytes_to_string_and_fsha(raw)
+        return frozenset(
+            Module(source_code=source, filename=self.filename, ext=self.ext).checksums
+        )
+
     @property
     def source_code(self):
         if self._source_code is None:
@@ -806,6 +841,7 @@ class Module:  # pylint: disable=too-many-instance-attributes
                 self._source_code, self.fs_fsha = "", None
             else:
                 self._source_code, fsha = bytes_to_string_and_fsha(source_bytes)
+                self.content_fsha = fsha
                 if self.fs_fsha not in (fsha, git_blob_sha(source_bytes)):
                     self.fs_fsha = fsha
         return self._source_code

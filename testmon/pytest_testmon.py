@@ -18,6 +18,7 @@ from _pytest.config import ExitCode, Config
 from _pytest.terminal import TerminalReporter
 
 from testmon.configure import TmConf
+from testmon.process_code import get_files_shas
 
 from testmon.testmon_core import (
     TestmonCollector,
@@ -271,13 +272,17 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
         )
 
     if should_collect:
+        if get_running_as(config) != "worker" and not config.option.collectonly:
+            # A fresh database may not have needed the Git index at selection.
+            # Cache it before importing tests can change a tracked helper.
+            get_files_shas(str(config.rootpath))
         config.pluginmanager.register(
             TestmonCollect(
                 TestmonCollector(
                     str(config.rootpath),
                     testmon_labels=testmon_options(config),
                     cov_plugin=cov_plugin,
-                    # A worker doesn't compute fingerprints, so it has no parse to share.
+                    # Workers need imports and digests only, not fingerprint blocks.
                     source_tree=(
                         None
                         if get_running_as(config) == "worker"
@@ -419,6 +424,7 @@ class TestmonCollect:
         self.raw_test_names = []
         self.cov_plugin = cov_plugin
         self._sessionstarttime = time.time()
+        self._versions = None
 
     @pytest.hookimpl(trylast=True, hookwrapper=True)
     def pytest_make_collect_report(self, collector):  # pylint: disable=unused-argument
@@ -438,6 +444,15 @@ class TestmonCollect:
                 retain=set(self.raw_test_names),
                 complete=not any("::" in arg for arg in config.args),
             )
+
+    def pytest_collection_finish(self, session):
+        if not session.items or session.config.option.collectonly:
+            return
+        graph = self.testmon.import_graph
+        self._versions = graph.snapshot_imports(
+            {home_file(item.nodeid) for item in session.items},
+            worker=self._running_as == "worker",
+        )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
@@ -459,6 +474,9 @@ class TestmonCollect:
             report.nodes_files_lines = self.testmon.get_batch_coverage_data()
             report.nodes_imports = self.testmon.nodes_imports(report.nodes_files_lines)
             report.module_index = self.testmon.module_index(report.nodes_files_lines)
+            if report.nodes_files_lines and self._versions is not None:
+                report.testmon_versions = self._versions
+                self._versions = None
             result.force_result(
                 report
             )  # under xdist, report is serialized on the worker and sent to the controller
@@ -478,6 +496,15 @@ class TestmonCollect:
             nodes = report.__dict__.pop("nodes_files_lines")
             imports = report.__dict__.pop("nodes_imports", None)
             index = report.__dict__.pop("module_index", None)
+            versions = report.__dict__.pop("testmon_versions", None)
+            if versions is not None:
+                tree = self.testmon_data.source_tree
+                if tree.versions is None:
+                    tree.versions = {}
+                known = tree.versions
+                for path, version in versions.items():
+                    if known.setdefault(path, version) != version:
+                        known[path] = None
             if nodes:
                 self._save_batch(worker, nodes, imports, index)
 

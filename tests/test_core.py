@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 import pytest
 from coverage import Coverage
 import textwrap
@@ -633,6 +634,250 @@ class TestSourceTree:
 
         assert module.source_code == "a = 1\n"
         assert module.fs_fsha == from_git
+
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_helper_edited_during_test(self, testdir, tracked):
+        helper = testdir.makepyfile(helper="def value(): return 1")
+        testdir.makepyfile(
+            test_helper="""
+            import os
+            from pathlib import Path
+            from helper import value
+
+            def test_value():
+                assert value() == 1
+                path = Path("helper.py")
+                old = path.stat()
+                path.write_text("def value(): return 22")
+                os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+            def test_unrelated():
+                pass
+            """
+        )
+        if tracked:
+            testdir.run("git", "init", "-q")
+            testdir.run("git", "add", "helper.py")
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=2)
+        assert "return 22" in helper.read()
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
+    @pytest.mark.parametrize("warm_git", [False, True])
+    def test_helper_first_imported_inside_test(self, testdir, monkeypatch, warm_git):
+        testdir.makepyfile(helper="def value(): return 1")
+        testdir.makepyfile(
+            test_lazy="""
+            import os
+            from pathlib import Path
+
+            def test_lazy():
+                from helper import value
+                assert value() == 1
+                if os.environ.get("EDIT_HELPER"):
+                    path = Path("helper.py")
+                    old = path.stat()
+                    path.write_text("def value(): return 22")
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            """,
+            test_other="def test_other(): pass",
+        )
+        if warm_git:
+            testdir.run("git", "init", "-q")
+            testdir.run("git", "add", "helper.py")
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=2)
+        with monkeypatch.context() as env:
+            env.setenv("EDIT_HELPER", "1")
+            testdir.runpytest_subprocess("--testmon-noselect").assert_outcomes(passed=2)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
+    @pytest.mark.parametrize("warm", [False, True])
+    def test_helper_rewritten_before_first_import(self, testdir, monkeypatch, warm):
+        # Merely seeing the import in the test source does not tell us which
+        # version it executed. Do not credit a pass to the pre-import bytes.
+        helper = testdir.makepyfile(helper="ANSWER = 0")
+        if warm:
+            testdir.makepyfile(
+                test_first="import helper\ndef test_value(): assert helper.ANSWER == 0"
+            )
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        testdir.makepyfile(
+            test_first="""
+            from pathlib import Path
+            import os
+
+            def test_value():
+                if os.environ.get("REWRITE_HELPER"):
+                    Path("helper.py").write_text("ANSWER = 42")
+                from helper import ANSWER
+                assert ANSWER == 42
+            """
+        )
+        with monkeypatch.context() as env:
+            env.setenv("REWRITE_HELPER", "1")
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        helper.write("ANSWER = 0")
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize("via", ["service", "fixture", "worker"])
+    def test_indirect_helper_edited(self, testdir, via):
+        args = []
+        if via == "worker":
+            pytest.importorskip("xdist")
+            args = ["-n", "2"]
+        if via == "fixture":
+            setup, argspec, call = "", "number", "number"
+            testdir.makeconftest("""
+                import pytest
+                import helper
+                @pytest.fixture
+                def number(): return helper.value()
+            """)
+        else:
+            setup, argspec, call = "from service import number", "", "number()"
+            testdir.makepyfile(
+                service="import helper\ndef number(): return helper.value()"
+            )
+        testdir.makepyfile(
+            helper="def value(): return 1",
+            test_indirect=f"""
+                import os
+                from pathlib import Path
+                {setup}
+
+                def test_value({argspec}):
+                    assert {call} == 1
+                    path = Path("helper.py")
+                    old = path.stat()
+                    path.write_text("def value(): return 22")
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            """,
+            test_other="def test_other(): pass",
+        )
+        testdir.runpytest_subprocess("--testmon", *args).assert_outcomes(passed=2)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
+    @pytest.mark.parametrize(
+        "module, statement",
+        [
+            ("pkg/helper.py", "from pkg import helper"),
+            ("tests/helper.py", "from . import helper"),
+            ("pkg/__init__.py", "import pkg as helper"),
+            ("src/pkg/helper.py", "from pkg import helper"),
+        ],
+    )
+    def test_lazy_package_import(self, pytester, module, statement):
+        pytester.makeini("[pytest]\npythonpath = src")
+        path = pytester.path / module
+        path.parent.mkdir(parents=True)
+        (path.parent / "__init__.py").touch()
+        path.write_text("def value(): return 1")
+        folder = pytester.path / "tests"
+        folder.mkdir(exist_ok=True)
+        (folder / "__init__.py").touch()
+        (folder / "test_lazy.py").write_text(
+            textwrap.dedent(f"""
+                import os
+                from pathlib import Path
+                def test_value():
+                    {statement}
+                    assert helper.value() == 1
+                    path = Path({module!r})
+                    old = path.stat()
+                    path.write_text("def value(): return 22")
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            """)
+        )
+        pytester.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        pytester.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize("replacement", [None, "def bad("])
+    def test_missing_import_blocks_do_not_hide_a_change(self, testdir, replacement):
+        path = testdir.makepyfile(helper="VALUE = 1")
+        with CoreTestmonDataForTest(system_packages="default") as data:
+            data.determine_stable()
+            tree = data.source_tree
+            tree.versions = {}
+            tree.remember("helper.py")
+            if replacement is None:
+                path.remove()
+            else:
+                path.write(replacement)
+
+            node = "example.rst::example.rst"
+            results, shared = data.get_tests_fingerprints(
+                {node: {}}, {}, {node: ["helper.py"]}
+            )
+            assert results[node]["deps"] == (stores.unmatched_file("example.rst"),)
+            assert not shared
+
+    def test_helper_rechecked_in_later_batch(self, testdir):
+        path = testdir.makepyfile(helper="def value(): return 1")
+        with CoreTestmonDataForTest(system_packages="default") as data:
+            data.determine_stable()
+            tree = data.source_tree
+            tree.versions = {}
+            tree.remember("helper.py")
+            node = "test_app.py::test_value"
+            coverage = {node: {"helper.py": {1}}}
+            first, _ = data.get_tests_fingerprints(coverage, {})
+            assert first[node]["deps"][0]["fsha"]
+            path.write("def value(): return 2")
+            later, _ = data.get_tests_fingerprints(coverage, {})
+            assert later[node]["deps"] == (stores.unmatched_file("test_app.py"),)
+
+    @pytest.mark.parametrize("warm", [False, True])
+    def test_git_helper_replaced_during_collection(self, testdir, warm):
+        testdir.makepyfile(
+            helper="def value(): return 1",
+            test_app="from helper import value\ndef test_value(): assert value() == 1",
+        )
+        testdir.run("git", "init", "-q")
+        testdir.run("git", "add", "helper.py", "test_app.py")
+        if warm:
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+
+        # A from-import can materialize the new bytes during dependency
+        # analysis, after Python imported the old ones.
+        testdir.makepyfile(
+            test_app="""
+                from pathlib import Path
+                from helper import value
+                if value() == 1:
+                    Path("helper.py").write_text("def value(): return 22")
+                def test_value(): assert 1 == value()
+            """
+        )
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize("worker", [False, True])
+    def test_file_rewritten_during_execution(self, pytester, worker):
+        args = []
+        if worker:
+            pytest.importorskip("xdist")
+            args = ["-n", "2"]
+        pytester.makepyfile(
+            test_own="""
+                from pathlib import Path
+                def test_example():
+                    Path(__file__).write_text("def test_example(): assert False")
+            """
+        )
+        pytester.runpytest_subprocess("--testmon", *args).assert_outcomes(passed=1)
+        pytester.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    def test_dynamic_import_with_future_timestamp_stabilizes(self, testdir):
+        helper = testdir.makepyfile(helper="def value(): return 1")
+        helper.setmtime(time.time() + 86400)
+        testdir.makepyfile(
+            test_dynamic="""
+                from importlib import import_module
+                def test_value():
+                    assert import_module("helper").value() == 1
+            """
+        )
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes()
 
     def test_file_edited_while_the_run_starts(self, testdir, git_repo, monkeypatch):
         passing, failing = "def f():\n    return 1\n", "def f():\n    return 22\n"

@@ -8,6 +8,7 @@ import random
 import sys
 import sysconfig
 import textwrap
+import time
 from base64 import b64encode
 from contextlib import contextmanager
 from functools import lru_cache
@@ -54,6 +55,8 @@ from testmon.stores import (  # pylint: disable=unused-import
     home_file,
     is_python_file,  # noqa: F401
     not_run_yet,  # noqa: F401
+    unmatched_file,
+    RACY_NS,
 )
 
 # Bump when results from an earlier collector can lack a required dependency.
@@ -110,10 +113,15 @@ class SourceTree:
         self.rootdir = rootdir
         self.packages = packages
         self.cache: dict = {}
+        self.started_ns = time.time_ns()
+        self.versions = None
+        self._fresh = set()
 
     def get_file(self, filename):
         if filename not in self.cache:
             code, fsha = get_source_sha(directory=self.rootdir, filename=filename)
+            if self.versions is not None:
+                self._fresh.add(filename)
             if fsha:
                 try:
                     fs_mtime = os.path.getmtime(os.path.join(self.rootdir, filename))
@@ -130,6 +138,86 @@ class SourceTree:
             else:
                 self.cache[filename] = None
         return self.cache[filename]
+
+    def remember(self, filename):
+        """A baseline for later comparison, separate from the parsed module cache."""
+        if filename in self.versions:
+            return
+        module = self.cache.get(filename)
+        try:
+            self.versions[filename] = (
+                module.initial_fsha
+                if module
+                else get_source_sha(self.rootdir, filename)[1]
+            )
+        except (OSError, SyntaxError, UnicodeError, LookupError):
+            self.versions[filename] = None
+
+    def _changes(self, name):
+        """Compare the source used to build a fingerprint with the run's inputs."""
+        try:
+            module = self.get_file(name)
+            if module is None:
+                return frozenset()
+            before = self.versions.get(name, module.initial_fsha)
+            if name not in self._fresh:
+                diff = module.disk_changes()
+            else:
+                # A fresh read. Materialize a lazy Git entry to verify the digest.
+                _ = module.source_code
+                diff = None
+            if not module.matches_digest(before):
+                return frozenset()
+            if name not in self.versions:
+                # Unknown until coverage processing. Bound both sides of the
+                # window so a file dated in the future can become stable.
+                stat = os.stat(os.path.join(self.rootdir, name))
+                latest = time.time_ns() + RACY_NS
+                if self.started_ns - RACY_NS <= stat.st_mtime_ns <= latest:
+                    return frozenset()
+                # On Unix an edit can still be visible in ctime even if the
+                # writer supplied a timestamp from a faster clock.
+                if (
+                    stat.st_mtime_ns > latest
+                    and self.started_ns <= stat.st_ctime_ns <= latest
+                ):
+                    return frozenset()
+            return diff
+        except (OSError, SyntaxError, UnicodeError, LookupError):
+            return frozenset()
+
+    def affected(self, context, covered, imported, checksums, checked):
+        """Check each helper once per batch, even when many tests share it."""
+        if self.versions is None:
+            return False
+        # The controller may have read a test for the first time after the
+        # worker ran it. Compare the fingerprint's source with the worker's
+        # digest. A single-process run already has the collected test cached.
+        home = home_file(context)
+        if home in covered and home in self.versions:
+            module = self.cache.get(home)
+            if module is None or not module.matches_digest(self.versions[home]):
+                return True
+        # A missing or invalid source may have no blocks. Also include paths
+        # reached only through NameGraph.
+        paths = set(covered).union(imported, checksums)
+        paths.discard(home)
+        for name in paths:
+            if name not in checked:
+                checked[name] = self._changes(name)
+            diff = checked[name]
+            if diff is not None and (
+                name in covered
+                or not checksums.get(name)
+                or not diff.issuperset(checksums[name])
+            ):
+                return True
+        return False
+
+    def finish_batch(self):
+        # Any module first loaded by this batch (including by ImportGraph)
+        # will need a fresh comparison if used again in a later batch.
+        self._fresh.clear()
 
 
 @lru_cache(maxsize=1000)
@@ -570,33 +658,44 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
         sets_by_key = {}
         nodes_imports = nodes_imports or {}
         self.names.use(module_index)
+        checked = {}
         for context in nodes_files_lines:
             checksums = {}  # filename: checksums of the blocks the test depends on
             executed = []
-            for filename, covered in nodes_files_lines[context].items():
-                if os.path.exists(os.path.join(self.rootdir, filename)):
-                    module = self.source_tree.get_file(filename)
+            covered_files = nodes_files_lines[context]
+            imported = nodes_imports.get(context, ())
+            for filename, covered in covered_files.items():
+                module = self.source_tree.get_file(filename)
+                if module is not None:
                     executed.append(filename)
                     checksums.setdefault(filename, set())
                     self._depend(checksums, filename, covered_blocks(module, covered))
-            for filename in nodes_imports.get(context, ()):
+            for filename in imported:
                 module = self.source_tree.get_file(filename)
                 if module:
                     self._depend(checksums, filename, module.around)
-            deps_n_outcomes: DepsNOutcomes = {
-                "deps": [
-                    self._record(filename, checksums.pop(filename))
-                    for filename in executed
-                ]
-            }
-            if checksums:
-                deps_n_outcomes["dependency_set"] = self.dependency_set(
-                    checksums, sets_by_key
-                )
+            deps_n_outcomes: DepsNOutcomes
+            if self.source_tree.affected(
+                context, covered_files, imported, checksums, checked
+            ):
+                # A null digest belongs on the test, never in a shared set.
+                deps_n_outcomes = {"deps": (unmatched_file(home_file(context)),)}
+            else:
+                deps_n_outcomes = {
+                    "deps": [
+                        self._record(filename, checksums.pop(filename))
+                        for filename in executed
+                    ]
+                }
+                if checksums:
+                    deps_n_outcomes["dependency_set"] = self.dependency_set(
+                        checksums, sets_by_key
+                    )
 
             deps_n_outcomes.update(process_result(reports.get(context, {})))
             deps_n_outcomes["forced"] = self.is_stable(context)
             test_executions_fingerprints[context] = deps_n_outcomes
+        self.source_tree.finish_batch()
         return test_executions_fingerprints, dict(sets_by_key.values())
 
     def _depend(self, checksums, filename, blocks):

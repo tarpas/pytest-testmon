@@ -58,3 +58,14 @@ def test_workers_follow_the_controller_to_local_storage(pytester, monkeypatch):
 
     result.assert_outcomes(passed=1)
     assert (pytester.path / get_data_file_path()).exists()
+
+
+def test_worker_digests_match_crlf_git_blobs(pytester):
+    (pytester.path / "helper.py").write_bytes(b"def value():\r\n    return 1\r\n")
+    (pytester.path / "test_app.py").write_bytes(
+        b"from helper import value\r\ndef test_value(): assert value() == 1\r\n"
+    )
+    pytester.run("git", "init", "-q")
+    pytester.run("git", "-c", "core.autocrlf=false", "add", ".")
+    pytester.runpytest_subprocess("--testmon", "-n", "2").assert_outcomes(passed=1)
+    pytester.runpytest_subprocess("--testmon").assert_outcomes()

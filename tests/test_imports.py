@@ -282,3 +282,14 @@ class TestNameGraph:
         assert list(graph.reached("lib.py", (0,))) == ["lib.py"]
         graph.use(sources.index)
         assert sorted(graph.reached("lib.py", (0,))) == ["consts.py", "lib.py"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="case-insensitive import root")
+def test_local_import_root_with_different_case(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "helper.py").write_text("VALUE = 1")
+    monkeypatch.setattr(sys, "path", [str(src).swapcase()])
+    assert list(ImportGraph(tmp_path)._local_candidates({"helper"})) == [
+        "src/helper.py"
+    ]
