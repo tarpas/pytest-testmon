@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 import pytest
 from coverage import Coverage
 import textwrap
@@ -823,6 +824,60 @@ class TestSourceTree:
             path.write("def value(): return 2")
             later, _ = data.get_tests_fingerprints(coverage, {})
             assert later[node]["deps"] == (stores.unmatched_file("test_app.py"),)
+
+    @pytest.mark.parametrize("warm", [False, True])
+    def test_git_helper_replaced_during_collection(self, testdir, warm):
+        testdir.makepyfile(
+            helper="def value(): return 1",
+            test_app="from helper import value\ndef test_value(): assert value() == 1",
+        )
+        testdir.run("git", "init", "-q")
+        testdir.run("git", "add", "helper.py", "test_app.py")
+        if warm:
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+
+        # A from-import can materialize the new bytes during dependency
+        # analysis, after Python imported the old ones.
+        testdir.makepyfile(
+            test_app="""
+                from pathlib import Path
+                from helper import value
+                if value() == 1:
+                    Path("helper.py").write_text("def value(): return 22")
+                def test_value(): assert 1 == value()
+            """
+        )
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize("worker", [False, True])
+    def test_file_rewritten_during_execution(self, pytester, worker):
+        args = []
+        if worker:
+            pytest.importorskip("xdist")
+            args = ["-n", "2"]
+        pytester.makepyfile(
+            test_own="""
+                from pathlib import Path
+                def test_example():
+                    Path(__file__).write_text("def test_example(): assert False")
+            """
+        )
+        pytester.runpytest_subprocess("--testmon", *args).assert_outcomes(passed=1)
+        pytester.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    def test_dynamic_import_with_future_timestamp_stabilizes(self, testdir):
+        helper = testdir.makepyfile(helper="def value(): return 1")
+        helper.setmtime(time.time() + 86400)
+        testdir.makepyfile(
+            test_dynamic="""
+                from importlib import import_module
+                def test_value():
+                    assert import_module("helper").value() == 1
+            """
+        )
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes()
 
     def test_file_edited_while_the_run_starts(self, testdir, git_repo, monkeypatch):
         passing, failing = "def f():\n    return 1\n", "def f():\n    return 22\n"

@@ -115,14 +115,13 @@ class SourceTree:
         self.cache: dict = {}
         self.started_ns = time.time_ns()
         self.versions = None
-        self._fresh = {}
+        self._fresh = set()
 
     def get_file(self, filename):
         if filename not in self.cache:
             code, fsha = get_source_sha(directory=self.rootdir, filename=filename)
             if self.versions is not None:
-                # Loading the source can replace a lazy Git digest.
-                self._fresh[filename] = fsha
+                self._fresh.add(filename)
             if fsha:
                 try:
                     fs_mtime = os.path.getmtime(os.path.join(self.rootdir, filename))
@@ -147,7 +146,9 @@ class SourceTree:
         module = self.cache.get(filename)
         try:
             self.versions[filename] = (
-                module.fs_fsha if module else get_source_sha(self.rootdir, filename)[1]
+                module.initial_fsha
+                if module
+                else get_source_sha(self.rootdir, filename)[1]
             )
         except (OSError, SyntaxError, UnicodeError, LookupError):
             self.versions[filename] = None
@@ -158,23 +159,29 @@ class SourceTree:
             module = self.get_file(name)
             if module is None:
                 return frozenset()
-            before = self.versions.get(name, self._fresh.get(name, module.fs_fsha))
+            before = self.versions.get(name, module.initial_fsha)
             if name not in self._fresh:
                 diff = module.disk_changes()
             else:
                 # A fresh read. Materialize a lazy Git entry to verify the digest.
                 _ = module.source_code
                 diff = None
-            if before != module.fs_fsha or not module.fs_fsha:
+            if not module.matches_digest(before):
                 return frozenset()
-            if (
-                name not in self.versions
-                and module.mtime is not None
-                and module.mtime * 1e9 >= self.started_ns - RACY_NS
-            ):
-                # First seen during coverage processing, possibly by the import
-                # graph. Account for coarse timestamps and clock skew.
-                return frozenset()
+            if name not in self.versions:
+                # Unknown until coverage processing. Bound both sides of the
+                # window so a file dated in the future can become stable.
+                stat = os.stat(os.path.join(self.rootdir, name))
+                latest = time.time_ns() + RACY_NS
+                if self.started_ns - RACY_NS <= stat.st_mtime_ns <= latest:
+                    return frozenset()
+                # On Unix an edit can still be visible in ctime even if the
+                # writer supplied a timestamp from a faster clock.
+                if (
+                    stat.st_mtime_ns > latest
+                    and self.started_ns <= stat.st_ctime_ns <= latest
+                ):
+                    return frozenset()
             return diff
         except (OSError, SyntaxError, UnicodeError, LookupError):
             return frozenset()
@@ -183,11 +190,18 @@ class SourceTree:
         """Check each helper once per batch, even when many tests share it."""
         if self.versions is None:
             return False
-        # Include raw paths, as a missing or invalid source may have no blocks,
-        # and files reached only through NameGraph. Leave collection of the
-        # test file itself to pytest.
+        # The controller may have read a test for the first time after the
+        # worker ran it. Compare the fingerprint's source with the worker's
+        # digest. A single-process run already has the collected test cached.
+        home = home_file(context)
+        if home in covered and home in self.versions:
+            module = self.cache.get(home)
+            if module is None or not module.matches_digest(self.versions[home]):
+                return True
+        # A missing or invalid source may have no blocks. Also include paths
+        # reached only through NameGraph.
         paths = set(covered).union(imported, checksums)
-        paths.discard(home_file(context))
+        paths.discard(home)
         for name in paths:
             if name not in checked:
                 checked[name] = self._changes(name)

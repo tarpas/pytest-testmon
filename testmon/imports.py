@@ -79,17 +79,18 @@ class ImportGraph:
         self.source_tree = source_tree
         # Module files are matched by prefix: resolving every path is too slow.
         self._prefixes = {
-            os.path.join(root, "")
+            os.path.normcase(os.path.join(root, ""))
             for root in (self.rootdir, os.path.realpath(self.rootdir))
         }
         # Installed packages are not project files, also when the virtualenv
         # is inside rootdir (the collector omits the same paths from coverage).
         self._omit = tuple(
-            os.path.join(path, "")
+            os.path.normcase(os.path.join(path, ""))
             for key, path in sysconfig.get_paths().items()
             if key.endswith("lib")
         )
         self._parsed = {}
+        self._worker_digests = None
         self._names = None
         self._files = None
         self._dependencies = {}
@@ -107,10 +108,11 @@ class ImportGraph:
             filename = getattr(module, "__file__", None)
             if not filename or not filename.endswith(".py"):
                 continue
-            if filename.startswith(self._omit):
+            key = os.path.normcase(filename)
+            if key.startswith(self._omit):
                 continue
             for prefix in self._prefixes:
-                if filename.startswith(prefix):
+                if key.startswith(prefix):
                     break
             else:
                 continue
@@ -131,7 +133,9 @@ class ImportGraph:
                 module.blocks  # parses; pylint: disable=pointless-statement
                 parsed = imports_exports(module.import_records)
             else:
-                source_code = read_source_sha(Path(self.rootdir) / filename)[0]
+                source_code, digest = read_source_sha(Path(self.rootdir) / filename)
+                if self._worker_digests is not None:
+                    self._worker_digests[filename] = digest
                 parsed = parse_imports(source_code or "")
             self._parsed[filename] = parsed
         return self._parsed[filename]
@@ -185,12 +189,16 @@ class ImportGraph:
             self._dependencies[filename] = found
         return self._dependencies[filename]
 
-    def snapshot_imports(self, test_files):
-        """Remember project imports in the process that collected the tests."""
+    def snapshot_imports(self, test_files, *, worker=False):
+        """Remember project imports. Only workers return digests to send back."""
         tree = self.source_tree
-        if tree is None or not test_files:
-            return
+        if not test_files or (tree is None and not worker):
+            return None
         _, packages = self.index()
+        if worker:
+            # Reuse the lightweight import parse. Leave Git and block
+            # fingerprints to the controller.
+            self._worker_digests = {}
         for filename in test_files:
             # Keep the original blocks for direct from-imports, so a change
             # to one function need not invalidate unrelated imports.
@@ -215,29 +223,42 @@ class ImportGraph:
                 while target and target not in sys.modules:
                     pending.add(target)
                     target = target.rpartition(".")[0]
-        tree.versions = {}
-        # Include fixtures and transitive imports. A clean Git entry needs
-        # only its digest, even for a project with many imported modules.
-        for filename in packages:
-            tree.remember(filename)
+        files = set(packages)  # includes fixtures and transitive imports
         if pending:
-            for filename in self._local_candidates(pending):
-                tree.remember(filename)
+            files.update(self._local_candidates(pending))
+        if worker:
+            versions, self._worker_digests = self._worker_digests, None
+            for name in files.difference(versions):
+                try:
+                    versions[name] = read_source_sha(Path(self.rootdir) / name)[1]
+                except (OSError, SyntaxError, UnicodeError, LookupError):
+                    versions[name] = None
+            return versions
+
+        # A lazy read above may have replaced fs_fsha. remember() takes the
+        # original digest, before any reads made by the import graph.
+        tree.versions = {}
+        for filename in files:
+            tree.remember(filename)
+        return None
 
     def _local_candidates(self, pending):
         """Possible lazy imports. Do not import them or add dependency edges."""
         root = Path(self.rootdir).resolve()
         roots = {root}
+        prefixes = tuple(self._prefixes)
         for path in sys.path:
-            if not isinstance(path, str) or not os.path.abspath(path).startswith(
-                tuple(self._prefixes)
-            ):
+            if not isinstance(path, str):
                 continue
             try:
+                if not os.path.normcase(os.path.abspath(path)).startswith(prefixes):
+                    continue
                 local = Path(path).resolve()
-                if local.is_relative_to(root) and not str(local).startswith(self._omit):
+                if local.is_relative_to(root) and not os.path.normcase(
+                    str(local) + os.sep
+                ).startswith(self._omit):
                     roots.add(local)
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, ValueError):
                 continue
         for name in pending:
             parts = name.split(".")

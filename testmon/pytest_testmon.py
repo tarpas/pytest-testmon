@@ -18,9 +18,9 @@ from _pytest.config import ExitCode, Config
 from _pytest.terminal import TerminalReporter
 
 from testmon.configure import TmConf
+from testmon.process_code import get_files_shas
 
 from testmon.testmon_core import (
-    SourceTree,
     TestmonCollector,
     eval_environment,
     TestmonData,
@@ -272,15 +272,19 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
         )
 
     if should_collect:
+        if get_running_as(config) != "worker" and not config.option.collectonly:
+            # A fresh database may not have needed the Git index at selection.
+            # Cache it before importing tests can change a tracked helper.
+            get_files_shas(str(config.rootpath))
         config.pluginmanager.register(
             TestmonCollect(
                 TestmonCollector(
                     str(config.rootpath),
                     testmon_labels=testmon_options(config),
                     cov_plugin=cov_plugin,
-                    # Workers know what they imported but never open the database.
+                    # Workers need imports and digests only, not fingerprint blocks.
                     source_tree=(
-                        SourceTree(str(config.rootpath))
+                        None
                         if get_running_as(config) == "worker"
                         else config.testmon_data.source_tree
                     ),
@@ -445,9 +449,10 @@ class TestmonCollect:
         if not session.items or session.config.option.collectonly:
             return
         graph = self.testmon.import_graph
-        graph.snapshot_imports({home_file(item.nodeid) for item in session.items})
-        if self._running_as == "worker" and graph.source_tree is not None:
-            self._versions = graph.source_tree.versions
+        self._versions = graph.snapshot_imports(
+            {home_file(item.nodeid) for item in session.items},
+            worker=self._running_as == "worker",
+        )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
