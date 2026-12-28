@@ -689,10 +689,16 @@ class TestSourceTree:
             testdir.runpytest_subprocess("--testmon-noselect").assert_outcomes(passed=2)
         testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
 
-    def test_helper_rewritten_before_first_import(self, testdir, monkeypatch):
+    @pytest.mark.parametrize("warm", [False, True])
+    def test_helper_rewritten_before_first_import(self, testdir, monkeypatch, warm):
         # Merely seeing the import in the test source does not tell us which
         # version it executed. Do not credit a pass to the pre-import bytes.
         helper = testdir.makepyfile(helper="ANSWER = 0")
+        if warm:
+            testdir.makepyfile(
+                test_first="import helper\ndef test_value(): assert helper.ANSWER == 0"
+            )
+            testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
         testdir.makepyfile(
             test_first="""
             from pathlib import Path
@@ -710,6 +716,113 @@ class TestSourceTree:
             testdir.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
         helper.write("ANSWER = 0")
         testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize("via", ["service", "fixture", "worker"])
+    def test_indirect_helper_edited(self, testdir, via):
+        args = []
+        if via == "worker":
+            pytest.importorskip("xdist")
+            args = ["-n", "2"]
+        if via == "fixture":
+            setup, argspec, call = "", "number", "number"
+            testdir.makeconftest("""
+                import pytest
+                import helper
+                @pytest.fixture
+                def number(): return helper.value()
+            """)
+        else:
+            setup, argspec, call = "from service import number", "", "number()"
+            testdir.makepyfile(
+                service="import helper\ndef number(): return helper.value()"
+            )
+        testdir.makepyfile(
+            helper="def value(): return 1",
+            test_indirect=f"""
+                import os
+                from pathlib import Path
+                {setup}
+
+                def test_value({argspec}):
+                    assert {call} == 1
+                    path = Path("helper.py")
+                    old = path.stat()
+                    path.write_text("def value(): return 22")
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            """,
+            test_other="def test_other(): pass",
+        )
+        testdir.runpytest_subprocess("--testmon", *args).assert_outcomes(passed=2)
+        testdir.runpytest_subprocess("--testmon").assert_outcomes(failed=1, passed=0)
+
+    @pytest.mark.parametrize(
+        "module, statement",
+        [
+            ("pkg/helper.py", "from pkg import helper"),
+            ("tests/helper.py", "from . import helper"),
+            ("pkg/__init__.py", "import pkg as helper"),
+            ("src/pkg/helper.py", "from pkg import helper"),
+        ],
+    )
+    def test_lazy_package_import(self, pytester, module, statement):
+        pytester.makeini("[pytest]\npythonpath = src")
+        path = pytester.path / module
+        path.parent.mkdir(parents=True)
+        (path.parent / "__init__.py").touch()
+        path.write_text("def value(): return 1")
+        folder = pytester.path / "tests"
+        folder.mkdir(exist_ok=True)
+        (folder / "__init__.py").touch()
+        (folder / "test_lazy.py").write_text(
+            textwrap.dedent(f"""
+                import os
+                from pathlib import Path
+                def test_value():
+                    {statement}
+                    assert helper.value() == 1
+                    path = Path({module!r})
+                    old = path.stat()
+                    path.write_text("def value(): return 22")
+                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            """)
+        )
+        pytester.runpytest_subprocess("--testmon").assert_outcomes(passed=1)
+        pytester.runpytest_subprocess("--testmon").assert_outcomes(failed=1)
+
+    @pytest.mark.parametrize("replacement", [None, "def bad("])
+    def test_missing_import_blocks_do_not_hide_a_change(self, testdir, replacement):
+        path = testdir.makepyfile(helper="VALUE = 1")
+        with CoreTestmonDataForTest(system_packages="default") as data:
+            data.determine_stable()
+            tree = data.source_tree
+            tree.versions = {}
+            tree.remember("helper.py")
+            if replacement is None:
+                path.remove()
+            else:
+                path.write(replacement)
+
+            node = "example.rst::example.rst"
+            results, shared = data.get_tests_fingerprints(
+                {node: {}}, {}, {node: ["helper.py"]}
+            )
+            assert results[node]["deps"] == (stores.unmatched_file("example.rst"),)
+            assert not shared
+
+    def test_helper_rechecked_in_later_batch(self, testdir):
+        path = testdir.makepyfile(helper="def value(): return 1")
+        with CoreTestmonDataForTest(system_packages="default") as data:
+            data.determine_stable()
+            tree = data.source_tree
+            tree.versions = {}
+            tree.remember("helper.py")
+            node = "test_app.py::test_value"
+            coverage = {node: {"helper.py": {1}}}
+            first, _ = data.get_tests_fingerprints(coverage, {})
+            assert first[node]["deps"][0]["fsha"]
+            path.write("def value(): return 2")
+            later, _ = data.get_tests_fingerprints(coverage, {})
+            assert later[node]["deps"] == (stores.unmatched_file("test_app.py"),)
 
     def test_file_edited_while_the_run_starts(self, testdir, git_repo, monkeypatch):
         passing, failing = "def f():\n    return 1\n", "def f():\n    return 22\n"

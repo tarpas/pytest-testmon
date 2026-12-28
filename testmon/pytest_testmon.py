@@ -20,6 +20,7 @@ from _pytest.terminal import TerminalReporter
 from testmon.configure import TmConf
 
 from testmon.testmon_core import (
+    SourceTree,
     TestmonCollector,
     eval_environment,
     TestmonData,
@@ -277,9 +278,9 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                     str(config.rootpath),
                     testmon_labels=testmon_options(config),
                     cov_plugin=cov_plugin,
-                    # A worker doesn't compute fingerprints, so it has no parse to share.
+                    # Workers know what they imported but never open the database.
                     source_tree=(
-                        None
+                        SourceTree(str(config.rootpath))
                         if get_running_as(config) == "worker"
                         else config.testmon_data.source_tree
                     ),
@@ -419,8 +420,7 @@ class TestmonCollect:
         self.raw_test_names = []
         self.cov_plugin = cov_plugin
         self._sessionstarttime = time.time()
-        if self._running_as == "controller":
-            self.testmon_data.source_tree.recording_since = self._sessionstarttime
+        self._versions = None
 
     @pytest.hookimpl(trylast=True, hookwrapper=True)
     def pytest_make_collect_report(self, collector):  # pylint: disable=unused-argument
@@ -442,23 +442,12 @@ class TestmonCollect:
             )
 
     def pytest_collection_finish(self, session):
-        """Keep the source imported by selected tests before running them.
-
-        Coverage batches can arrive long after a helper was imported. Use
-        the same source cache as fingerprinting and keep Git reads lazy
-        for everything outside the selected tests' imports.
-        """
-        if (
-            not session.items
-            or session.config.option.collectonly
-            or self._running_as != "single"
-        ):
+        if not session.items or session.config.option.collectonly:
             return
-        tree = self.testmon_data.source_tree
-        tree.recording_since = self._sessionstarttime
-        self.testmon.import_graph.snapshot_imports(
-            {home_file(item.nodeid) for item in session.items}
-        )
+        graph = self.testmon.import_graph
+        graph.snapshot_imports({home_file(item.nodeid) for item in session.items})
+        if self._running_as == "worker" and graph.source_tree is not None:
+            self._versions = graph.source_tree.versions
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
@@ -480,6 +469,9 @@ class TestmonCollect:
             report.nodes_files_lines = self.testmon.get_batch_coverage_data()
             report.nodes_imports = self.testmon.nodes_imports(report.nodes_files_lines)
             report.module_index = self.testmon.module_index(report.nodes_files_lines)
+            if report.nodes_files_lines and self._versions is not None:
+                report.testmon_versions = self._versions
+                self._versions = None
             result.force_result(
                 report
             )  # under xdist, report is serialized on the worker and sent to the controller
@@ -499,6 +491,15 @@ class TestmonCollect:
             nodes = report.__dict__.pop("nodes_files_lines")
             imports = report.__dict__.pop("nodes_imports", None)
             index = report.__dict__.pop("module_index", None)
+            versions = report.__dict__.pop("testmon_versions", None)
+            if versions is not None:
+                tree = self.testmon_data.source_tree
+                if tree.versions is None:
+                    tree.versions = {}
+                known = tree.versions
+                for path, version in versions.items():
+                    if known.setdefault(path, version) != version:
+                        known[path] = None
             if nodes:
                 self._save_batch(worker, nodes, imports, index)
 

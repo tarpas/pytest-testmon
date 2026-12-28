@@ -186,33 +186,69 @@ class ImportGraph:
         return self._dependencies[filename]
 
     def snapshot_imports(self, test_files):
-        """Keep selected tests' helper sources for the subsequent coverage batches."""
-        pending = set()
-        for filename in test_files:
-            for dep in self.dependencies(filename):
-                self.source_tree.get_file(dep)
-
-            # An import inside a test need not be in sys.modules yet. A matching
-            # source at the project root can be captured without importing it.
-            # This never adds a dependency: nodes_imports resolves actual imports.
-            if filename in self._names:
-                for module, level, _ in self._parse(filename)[0]:
-                    name = absolute(module, level, self._names[filename])
-                    if name and name not in sys.modules:
-                        pending.add(name.replace(".", "/") + ".py")
-
-        if not pending:
+        """Remember project imports in the process that collected the tests."""
+        tree = self.source_tree
+        if tree is None or not test_files:
             return
+        _, packages = self.index()
+        for filename in test_files:
+            # Keep the original blocks for direct from-imports, so a change
+            # to one function need not invalidate unrelated imports.
+            self.dependencies(filename)
+
+        # Include local imports inside the helpers we already had to parse.
+        pending = set()
+        for filename, (records, _) in self._parsed.items():
+            for module, level, name in records:
+                target = absolute(module, level, packages.get(filename))
+                if not target:
+                    continue
+                if (
+                    name
+                    and name != STAR
+                    and (
+                        target not in sys.modules
+                        or hasattr(sys.modules[target], "__path__")
+                    )
+                ):
+                    target = f"{target}.{name}"
+                while target and target not in sys.modules:
+                    pending.add(target)
+                    target = target.rpartition(".")[0]
+        tree.versions = {}
+        # Include fixtures and transitive imports. A clean Git entry needs
+        # only its digest, even for a project with many imported modules.
+        for filename in packages:
+            tree.remember(filename)
+        if pending:
+            for filename in self._local_candidates(pending):
+                tree.remember(filename)
+
+    def _local_candidates(self, pending):
+        """Possible lazy imports. Do not import them or add dependency edges."""
         root = Path(self.rootdir).resolve()
-        for filename in pending:
-            path = root / filename
-            try:
-                if path.is_file() and path.resolve().is_relative_to(root):
-                    # The file may change before the import actually executes.
-                    self.source_tree.get_file(filename, digest_only=True)
-            except (OSError, SyntaxError, UnicodeError, LookupError):
-                # This import might never execute.
+        roots = {root}
+        for path in sys.path:
+            if not isinstance(path, str) or not os.path.abspath(path).startswith(
+                tuple(self._prefixes)
+            ):
                 continue
+            try:
+                local = Path(path).resolve()
+                if local.is_relative_to(root) and not str(local).startswith(self._omit):
+                    roots.add(local)
+            except (OSError, RuntimeError):
+                continue
+        for name in pending:
+            parts = name.split(".")
+            for folder in roots:
+                candidate = folder.joinpath(*parts)
+                for path in (candidate.with_suffix(".py"), candidate / "__init__.py"):
+                    try:
+                        if path.is_file() and path.resolve().is_relative_to(root):
+                            yield path.relative_to(root).as_posix()
+                    except (OSError, RuntimeError):
+                        continue
 
     def nodes_imports(self, nodes_files_lines):
         """For each test: the files imported by the files it executed, in which

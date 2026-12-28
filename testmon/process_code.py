@@ -796,6 +796,29 @@ class Module:  # pylint: disable=too-many-instance-attributes
             self._blocks_by_line = by_line
         return self._blocks_by_line
 
+    def disk_changes(self):
+        """None for unchanged source, otherwise the new checksums, if available.
+
+        A digest-only entry must read its source anyway. If it disagrees with
+        the digest there are no original blocks to compare against.
+        """
+        if self._source_code is None:
+            before = self.fs_fsha
+            _ = self.source_code
+            return None if self.fs_fsha == before else frozenset()
+
+        raw = read_bytes(Path(self.rootdir) / self.filename)
+        if raw is None:
+            return frozenset()
+        if self.fs_fsha == git_blob_sha(raw) or (
+            b"\r\n" in raw and self.fs_fsha == git_blob_sha(raw.replace(b"\r\n", b"\n"))
+        ):
+            return None
+        source, _ = bytes_to_string_and_fsha(raw)
+        return frozenset(
+            Module(source_code=source, filename=self.filename, ext=self.ext).checksums
+        )
+
     @property
     def source_code(self):
         if self._source_code is None:
