@@ -3120,15 +3120,18 @@ class TestmonCollect:
             """
 
         testdir.makepyfile(test_a=test_template.replace("$r", "1 == 1"))
-        thread = Thread(
-            target=make_second_version, args=(while_running_condition,)
-        )  # wait for the
-        # test execution and change test_a.py to version 2
+        thread = Thread(target=make_second_version, args=(while_running_condition,))
+
+        class WaitForEdit:
+            def pytest_itemcollected(self):
+                # The import above triggers a save during collection (#296).
+                # Complete it before the store records the collected file.
+                # A save during execution is covered separately.
+                thread.join()
+
         thread.start()
-        testdir.runpytest_inprocess(
-            "--testmon",
-        )
-        thread.join()
+        first = testdir.runpytest_inprocess("--testmon", plugins=[WaitForEdit()])
+        first.assert_outcomes(passed=1)
 
         result = testdir.runpytest_inprocess("--testmon")
         result.stdout.fnmatch_lines(
