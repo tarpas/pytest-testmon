@@ -2729,6 +2729,46 @@ class TestFunctionBlocks:
             failed=1, deselected=0 if local_remote.name == "xdist" else 2
         )
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            """
+            class TestGroup:
+                def setup_class(self):
+                    self.values = ["A", "B"]
+
+                def test_a(self):
+                    assert "A" in self.values
+
+                def test_b(self):
+                    assert "B" in self.values
+            """,
+            """
+            def setup_module(module):
+                module.values = ["A", "B"]
+
+            def test_a():
+                assert "A" in values
+
+            def test_b():
+                assert "B" in values
+            """,
+        ],
+        ids=["class", "module"],
+    )
+    def test_shared_xunit_setup_change_selects_all_consumers(self, testdir, source):
+        source = textwrap.dedent(source)
+        testdir.makeini("[pytest]")
+        testdir.makepyfile(
+            test_group=source, test_unrelated="def test_unrelated(): pass"
+        )
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=3)
+
+        changepyfile(testdir, test_group=source.replace('["A", "B"]', '["A"]'))
+        result = testdir.runpytest_inprocess("--testmon", "-v")
+        result.assert_outcomes(passed=1, failed=1)
+        result.stdout.fnmatch_lines(["*test_group.py*test_b FAILED*"])
+
     def test_inherited_test_is_found_in_the_other_file(self, local_remote):
         """A test added to a base class is a new test of the subclasses, wherever they are."""
         base = textwrap.dedent(

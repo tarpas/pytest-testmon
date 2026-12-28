@@ -199,6 +199,11 @@ PYTEST_NAMES = frozenset(
     }
 )
 
+# Pytest executes these once per class or module, so only one test records
+# each hook's execution even though it affects the whole group.
+SHARED_CLASS_HOOKS = frozenset({"setup_class", "teardown_class"})
+SHARED_MODULE_HOOKS = frozenset({"setup_module", "teardown_module"})
+
 # Module-level variables that pytest reads by their name.
 PYTEST_VARIABLES = frozenset(
     {"pytestmark", "pytest_plugins", "collect_ignore", "collect_ignore_glob"}
@@ -414,6 +419,7 @@ class Module:  # pylint: disable=too-many-instance-attributes
         self._depth = 0  # of nested functions
         self._decorated = []  # the parts of the decorator block
         self._decorator_reads = Reads()
+        self._shared_xunit_hooks = []
         self.mtime = mtime
         self._source_code = (
             None if source_code is None else textwrap.dedent(source_code)
@@ -537,6 +543,12 @@ class Module:  # pylint: disable=too-many-instance-attributes
         reads, self._reads = self._reads, outer
         if self._depth:  # what a nested function reads, the one around it reads too
             outer.update(reads)
+        elif node.name in (SHARED_CLASS_HOOKS if scope else SHARED_MODULE_HOOKS):
+            # Include nested functions too: another test may use state created here
+            # without covering any lines from the hook or its helpers.
+            self._shared_xunit_hooks.append(
+                (f"{name}: {ast.dump(node, annotate_fields=False)}", reads)
+            )
         if end is None:  # not known from the statement that follows
             end = node.body[-1].end_lineno
         self._blocks.append(
@@ -633,6 +645,8 @@ class Module:  # pylint: disable=too-many-instance-attributes
                     binding[1:] for binding in reads.imports if binding[3]
                 )
         global_reads.update(self._decorator_reads)
+        for _, reads in self._shared_xunit_hooks:
+            global_reads.update(reads)
         # The names that the global code reads belong to it, with those their values read.
         held = closure(global_reads.names | found_by_pytest, name_reads)
         for name in held:
@@ -685,11 +699,15 @@ class Module:  # pylint: disable=too-many-instance-attributes
                 NAMES,
             )
         )
-        global_code = ", ".join(
+        global_parts = [
             text
             for name, text in parts
             if text and (name is None or name in held or name in unread)
-        )
+        ]
+        # Use the global block so every test that depends on the file sees changes
+        # to its shared setup or teardown, including tests that did not run the hook.
+        global_parts.extend(text for text, _ in self._shared_xunit_hooks)
+        global_code = ", ".join(global_parts)
         self._blocks.append(
             Block(1, max(end, 1), global_code, GLOBAL_NAME, GLOBAL, global_reads)
         )
