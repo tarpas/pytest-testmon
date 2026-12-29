@@ -1344,6 +1344,55 @@ def test_add():    assert add(1, 2) == 3
             tmdata_with_dummy_packages.determine_stable()
             assert bool(tmdata_with_dummy_packages.system_packages_change)
 
+    def test_maxfail_updates_cached_passes(self, testdir, monkeypatch):
+        testdir.makepyfile(
+            """
+            import os
+            import pytest
+
+            @pytest.mark.parametrize("n", [0, 1, 2])
+            def test_case(n):
+                assert not os.getenv("TESTMON_FAIL_CASE")
+            """
+        )
+        monkeypatch.delenv("TESTMON_FAIL_CASE", raising=False)
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=3)
+
+        # Fail whichever case runs first, without changing any source files.
+        monkeypatch.setenv("TESTMON_FAIL_CASE", "1")
+        testdir.runpytest_inprocess("--testmon-noselect", "-x").assert_outcomes(
+            failed=1
+        )
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(failed=1, deselected=2)
+
+    def test_maxfail_during_teardown_saves_completed_tests(self, testdir):
+        testdir.makepyfile(
+            """
+            import pytest
+
+            @pytest.fixture
+            def resource():
+                yield
+                pytest.fail("cleanup failed")
+
+            def test_before():
+                pass
+
+            def test_error(resource):
+                pass
+
+            def test_after():
+                pass
+            """
+        )
+        testdir.runpytest_inprocess("--testmon", "--maxfail=1").assert_outcomes(
+            passed=2, errors=1
+        )
+        # Rerun the error and the unexecuted test, but not the completed pass.
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(
+            passed=2, errors=1, deselected=1
+        )
+
     def test_interrupted(self, test_a, testdir):
         testdir.runpytest_inprocess("--testmon")
 

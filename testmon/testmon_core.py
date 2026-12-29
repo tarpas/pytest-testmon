@@ -1040,7 +1040,7 @@ class TestmonCollector:
     def discard_current(self):
         self._interrupted_at = self._test_name
 
-    def get_batch_coverage_data(self):
+    def get_batch_coverage_data(self, *, force=False):
         if self.check_stack != TestmonCollector.coverage_stack:
             pytest.exit(
                 (
@@ -1054,7 +1054,8 @@ class TestmonCollector:
         nodes_files_lines = {}
 
         if self.cov and (
-            len(self.batched_test_names) >= TEST_BATCH_SIZE
+            force
+            or len(self.batched_test_names) >= TEST_BATCH_SIZE
             or self._next_test_name is None
             or self._interrupted_at
         ):
