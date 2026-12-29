@@ -39,6 +39,40 @@ def git_init():
 
 
 class TestCreateAndMatchFingerprintRoundtrip:
+    def test_move_statement_across_else(self):
+        # The statements stay in the same order, but price(True) changes from 3 to 1.
+        before = """\
+            def price(flag):
+                n = 0
+                if flag:
+                    n += 1
+                    n += 2
+                else:
+                    n += 4
+                return n
+        """
+        after = """\
+            def price(flag):
+                n = 0
+                if flag:
+                    n += 1
+                else:
+                    n += 2
+                    n += 4
+                return n
+        """
+        fingerprint = create_fingerprint_source(before, {2, 3, 4, 5, 8})
+        commented = before.replace("n = 0", "n = 0  # init")
+        assert match_fingerprint_source(commented, fingerprint)
+        assert not match_fingerprint_source(after, fingerprint)
+
+    def test_move_positional_only_boundary(self):
+        # add(1, b=2, c=3) is valid only with the original signature.
+        before = "def add(a, /, b, c):\n    return a + b + c\n"
+        after = "def add(a, b, /, c):\n    return a + b + c\n"
+        fingerprint = create_fingerprint_source(before, {2})
+        assert not match_fingerprint_source(after, fingerprint)
+
     def test_minimal_module(self):
         fingerprint = create_fingerprint_source(
             """\
