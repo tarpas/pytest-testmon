@@ -9,6 +9,7 @@ import os
 
 from collections import defaultdict
 from datetime import date, timedelta
+from functools import lru_cache
 
 from pathlib import Path
 from typing import NamedTuple
@@ -554,7 +555,7 @@ class TestmonXdistSync:
         if self.await_nodes == 0 and self.sync:
             # Remember runnable tests even if the worker later crashes. Collection
             # errors and deselection can both leave names out of this list.
-            if node.config.getoption("dist") == "loadgroup":
+            if node.config.getoption("dist") == "loadgroup" and xdist_renames():
                 ids = map(without_group, ids)
             node.config.testmon_data.sync_db_fs_tests(retain=set(ids), complete=False)
 
@@ -583,11 +584,20 @@ def found_tests(outcome):
     ]
 
 
+@lru_cache(maxsize=None)
+def xdist_renames():
+    """Up to 3.8, xdist appends "@group" to the node ids of grouped tests on the
+    workers, after collection, with --dist loadgroup. 3.9 sends the groups separately."""
+    from xdist.remote import WorkerInteractor  # pylint: disable=import-outside-toplevel
+
+    return hasattr(WorkerInteractor, "pytest_collection_modifyitems")
+
+
 def name_of(item):
-    """The node id of the item without the "@group" that xdist appends to it on the
-    workers, after collection, with --dist loadgroup. Any other change of a node id
-    stays: another plugin can tell two tests apart by it."""
-    if not item.config.getoption("loadgroup", False):  # xdist sets it on the workers
+    """The node id of the item without the group, see xdist_renames. Any other change
+    of a node id stays: another plugin can tell two tests apart by it."""
+    # xdist sets the option on the workers.
+    if not item.config.getoption("loadgroup", False) or not xdist_renames():
         return item.nodeid
     if not hasattr(item, "_testmon_group"):
         # Once, before the test runs: it can add marks. As xdist builds it.

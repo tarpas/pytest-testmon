@@ -3093,8 +3093,9 @@ class TestPytestCollectionPhase:
         assert retry.ret == pytest.ExitCode.TESTS_FAILED
 
     def test_xdist_group(self, local_remote):
-        """--dist loadgroup appends "@group" to the node ids of grouped tests, after
-        they are collected. The names testmon stores and compares do not have it."""
+        """With --dist loadgroup, xdist before 3.9 appends "@group" to the node ids of
+        grouped tests, after they are collected. The names testmon stores and compares
+        do not have it."""
         pytest.importorskip("xdist")
         args = ("--testmon", "-n", "2", "--dist", "loadgroup", "-v")
         local_remote.makepyfile(
@@ -3120,9 +3121,7 @@ class TestPytestCollectionPhase:
                     pass
             """,
         )
-        first = local_remote.runpytest_inprocess(*args)
-        first.assert_outcomes(passed=4, failed=1)
-        first.stdout.fnmatch_lines(["*test_grouped?y@z?@first*"])  # xdist did rename
+        local_remote.runpytest_inprocess(*args).assert_outcomes(passed=4, failed=1)
         names = {n for n in local_remote.td.all_tests if "<collected>" not in n}
         assert names == {
             "test_a.py::test_grouped[x]",
@@ -3155,7 +3154,10 @@ class TestPytestCollectionPhase:
             def pytest_collection_modifyitems(items):
                 for item in list(items):
                     clone = copy.copy(item)
-                    clone._nodeid = item.nodeid + "-copy"
+                    if hasattr(item, "_id"):  # pytest 9.2
+                        clone._id = item.parent.id.child(item.name + "-copy")
+                    else:
+                        clone._nodeid = item.nodeid + "-copy"
                     clone.obj = lambda: None
                     clone._initrequest()
                     items.append(clone)
