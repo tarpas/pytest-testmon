@@ -3092,6 +3092,108 @@ class TestPytestCollectionPhase:
         retry.stdout.fnmatch_lines(["FAILED test_trial.py::TestGroup::test_new*"])
         assert retry.ret == pytest.ExitCode.TESTS_FAILED
 
+    def test_xdist_group(self, local_remote):
+        """--dist loadgroup appends "@group" to the node ids of grouped tests, after
+        they are collected. The names testmon stores and compares do not have it."""
+        pytest.importorskip("xdist")
+        args = ("--testmon", "-n", "2", "--dist", "loadgroup", "-v")
+        local_remote.makepyfile(
+            lib="def one():\n    return 1\n",
+            test_a="""
+                import pytest
+                from lib import one
+
+                @pytest.mark.xdist_group("first")
+                @pytest.mark.parametrize("value", ["x", "y@z"])
+                def test_grouped(value):
+                    assert one() == 1
+
+                @pytest.mark.xdist_group("second")
+                class TestGrouped:
+                    def test_passes(self):
+                        pass
+
+                    def test_fails(self):
+                        assert False
+
+                def test_plain():
+                    pass
+            """,
+        )
+        first = local_remote.runpytest_inprocess(*args)
+        first.assert_outcomes(passed=4, failed=1)
+        first.stdout.fnmatch_lines(["*test_grouped?y@z?@first*"])  # xdist did rename
+        names = {n for n in local_remote.td.all_tests if "<collected>" not in n}
+        assert names == {
+            "test_a.py::test_grouped[x]",
+            "test_a.py::test_grouped[y@z]",
+            "test_a.py::TestGrouped::test_passes",
+            "test_a.py::TestGrouped::test_fails",
+            "test_a.py::test_plain",
+        }
+
+        # Only the failed test runs again, also without the groups in the names.
+        local_remote.runpytest_inprocess(*args).assert_outcomes(failed=1)
+        local_remote.runpytest_inprocess("--testmon", "-n", "2").assert_outcomes(
+            failed=1
+        )
+
+        changepyfile(local_remote.testdir, lib="def one():\n    return 2 - 1\n")
+        local_remote.runpytest_inprocess(*args).assert_outcomes(passed=2, failed=1)
+
+    @pytest.mark.parametrize("dist", ["load", "loadgroup"])
+    def test_node_id_of_another_plugin(self, local_remote, dist):
+        """A plugin copies a test and gives the copy its own node id. The result of the
+        copy must not hide the failure of the original."""
+        args = ["--testmon"]
+        if dist == "loadgroup":
+            pytest.importorskip("xdist")
+            args += ["-n", "2", "--dist", dist]
+        local_remote.testdir.makeconftest("""
+            import copy
+
+            def pytest_collection_modifyitems(items):
+                for item in list(items):
+                    clone = copy.copy(item)
+                    clone._nodeid = item.nodeid + "-copy"
+                    clone.obj = lambda: None
+                    clone._initrequest()
+                    items.append(clone)
+        """)
+        local_remote.makepyfile(
+            test_a="""
+                import pytest
+
+                @pytest.mark.xdist_group("db@east")
+                def test_fails():
+                    assert False
+            """
+        )
+        local_remote.runpytest_inprocess(*args).assert_outcomes(passed=1, failed=1)
+        assert local_remote.td.all_tests["test_a.py::test_fails"]["failed"]
+
+        again = local_remote.runpytest_inprocess(*args)
+        assert again.parseoutcomes().get("failed") == 1
+        assert again.ret == pytest.ExitCode.TESTS_FAILED
+
+    def test_xdist_group_in_a_partial_run(self, local_remote):
+        """A run of named tests is no complete collection, which would remove a wrong name."""
+        pytest.importorskip("xdist")
+        local_remote.makepyfile(
+            test_a="""
+                import pytest
+
+                @pytest.mark.xdist_group("db@east")
+                def test_db():
+                    pass
+            """
+        )
+        local_remote.runpytest_inprocess(
+            "--testmon", "-n", "2", "--dist", "loadgroup", "test_a.py::test_db"
+        ).assert_outcomes(passed=1)
+        names = {n for n in local_remote.td.all_tests if "<collected>" not in n}
+        assert names == {"test_a.py::test_db"}
+
 
 while_running_condition = Condition()
 

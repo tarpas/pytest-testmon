@@ -442,8 +442,8 @@ class TestmonCollect:
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
         self.testmon.start_testmon(
-            item.nodeid,
-            nextitem.nodeid if nextitem else None,
+            name_of(item),
+            name_of(nextitem) if nextitem else None,
             own_line(item, str(item.config.rootpath)),
         )
         result = yield
@@ -454,6 +454,8 @@ class TestmonCollect:
     def pytest_runtest_makereport(self, item, call):  # pylint: disable=unused-argument
         result = yield
 
+        if name_of(item) != item.nodeid:
+            result.get_result().testmon_name = name_of(item)
         if call.when == "teardown":
             report = result.get_result()
             report.nodes_files_lines = self.testmon.get_batch_coverage_data()
@@ -470,7 +472,8 @@ class TestmonCollect:
 
         # Workers flush independently and can run the same nodeid (--dist=each).
         worker = getattr(report, "worker_id", None)
-        phases = self.pending_phases[worker].setdefault(report.nodeid, {})
+        name = getattr(report, "testmon_name", report.nodeid)
+        phases = self.pending_phases[worker].setdefault(name, {})
         phases[report.when] = PhaseResult(report.outcome, report.duration)
         if report.when == "teardown" and hasattr(report, "nodes_files_lines"):
             # Pytest's terminal statistics may retain the report until exit.
@@ -551,6 +554,8 @@ class TestmonXdistSync:
         if self.await_nodes == 0 and self.sync:
             # Remember runnable tests even if the worker later crashes. Collection
             # errors and deselection can both leave names out of this list.
+            if node.config.getoption("dist") == "loadgroup":
+                ids = map(without_group, ids)
             node.config.testmon_data.sync_db_fs_tests(retain=set(ids), complete=False)
 
     def pytest_testnodedown(self, node, error):  # pylint: disable=unused-argument
@@ -578,13 +583,41 @@ def found_tests(outcome):
     ]
 
 
+def name_of(item):
+    """The node id of the item without the "@group" that xdist appends to it on the
+    workers, after collection, with --dist loadgroup. Any other change of a node id
+    stays: another plugin can tell two tests apart by it."""
+    if not item.config.getoption("loadgroup", False):  # xdist sets it on the workers
+        return item.nodeid
+    if not hasattr(item, "_testmon_group"):
+        # Once, before the test runs: it can add marks. As xdist builds it.
+        groups = {
+            str(mark.args[0] if mark.args else mark.kwargs.get("name", "default"))
+            for mark in item.iter_markers("xdist_group")
+        }
+        item._testmon_group = "@" + "_".join(sorted(groups)) if groups else ""
+    group = item._testmon_group
+    if group and item.nodeid.endswith(group):
+        return item.nodeid[: -len(group)]
+    return item.nodeid
+
+
+def without_group(nodeid):
+    """name_of for the ids that a worker sends to the controller, which has no marks:
+    the group starts at the first "@" after the parameters or, without parameters, in
+    the name of the test. A group with a "]" is not found; its test is then known under
+    a second name until the next complete collection."""
+    start = nodeid.find("@", max(nodeid.find("::"), nodeid.rfind("]")))
+    return nodeid if start < 0 or "::" not in nodeid else nodeid[:start]
+
+
 def sort_items_by_duration(items, avg_durations) -> None:
-    items.sort(key=lambda item: avg_durations[item.nodeid])
+    items.sort(key=lambda item: avg_durations[name_of(item)])
     items.sort(
-        key=lambda item: avg_durations[get_test_execution_class_name(item.nodeid)]
+        key=lambda item: avg_durations[get_test_execution_class_name(name_of(item))]
     )
     items.sort(
-        key=lambda item: avg_durations[get_test_execution_module_name(item.nodeid)]
+        key=lambda item: avg_durations[get_test_execution_module_name(name_of(item))]
     )
 
 
@@ -685,11 +718,12 @@ class TestmonSelect:  # pylint: disable=too-many-instance-attributes
         selected = []
         deselected = []
         for item in items:
-            file = home_file(item.nodeid)
+            name = name_of(item)
+            file = home_file(name)
             if (
-                item.nodeid in self.deselected_tests
+                name in self.deselected_tests
                 or file in self.unlisted_files
-                or (file in expected and item.nodeid not in self.to_run)
+                or (file in expected and name not in self.to_run)
             ):
                 deselected.append(item)
             else:

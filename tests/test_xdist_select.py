@@ -2,6 +2,7 @@ import socket
 
 import pytest
 
+from testmon.pytest_testmon import without_group
 from testmon.testmon_core import get_data_file_path
 
 pytest_plugins = ("pytester",)
@@ -58,3 +59,20 @@ def test_workers_follow_the_controller_to_local_storage(pytester, monkeypatch):
 
     result.assert_outcomes(passed=1)
     assert (pytester.path / get_data_file_path()).exists()
+
+
+@pytest.mark.parametrize(
+    "nodeid, name",
+    [
+        ("test_a.py::test_1@group", "test_a.py::test_1"),
+        ("test_a.py::test_1[x@y]@group", "test_a.py::test_1[x@y]"),
+        ("test_a.py::test_1@db@east", "test_a.py::test_1"),
+        ("test_a.py::test_1[x@y]@db@east", "test_a.py::test_1[x@y]"),
+        ("a@b/test_a.py::test_1@db::east", "a@b/test_a.py::test_1"),
+        ("test_a.py::test_1[x@y]", "test_a.py::test_1[x@y]"),
+        ("a@b/test_a.py::test_1", "a@b/test_a.py::test_1"),
+        ("test_a.py::test_1", "test_a.py::test_1"),
+    ],
+)
+def test_without_group(nodeid, name):
+    assert without_group(nodeid) == name
