@@ -301,6 +301,30 @@ class TestTestmonRecursive:
 
         assert nodes_files_lines["1"]["shared_dep.py"] == {2}
         assert nodes_files_lines["2"]["shared_dep.py"] == {2}
+        # Repeated dependencies should cost one line set per file, not one per test.
+        assert (
+            nodes_files_lines["1"]["shared_dep.py"]
+            is nodes_files_lines["2"]["shared_dep.py"]
+        )
+
+    def test_shared_lines_do_not_share_the_tests_own_line(self, testdir):
+        testdir.makepyfile(shared_own="def f(x):\n    return x + 1\n")
+        testdir.syspathinsert()
+        import shared_own  # pylint: disable=import-error,import-outside-toplevel
+
+        testmon = CoreTestmon(rootdir=str(testdir.tmpdir))
+        try:
+            testmon.start_testmon("a", next_test_name="b", own=("shared_own.py", 5))
+            shared_own.f(1)
+            assert testmon.get_batch_coverage_data() == {}
+            testmon.start_testmon("b")
+            shared_own.f(2)
+            nodes = testmon.get_batch_coverage_data()
+        finally:
+            testmon.close()
+
+        assert nodes["a"]["shared_own.py"] == {2, 5}
+        assert nodes["b"]["shared_own.py"] == {2}
 
     def test_easy(self, testdir):
         testdir.makepyfile(

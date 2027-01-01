@@ -1120,14 +1120,22 @@ class TestmonCollector:
                 continue
             relfilename = cached_relpath(file, self.rootdir)
 
-            contexts_by_lineno = cov_data.contexts_by_lineno(file)
-
-            for lineno, contexts in contexts_by_lineno.items():
-                for context in contexts:
-                    nodes_files_lines.setdefault(context, {}).setdefault(
-                        relfilename, set()
-                    ).add(lineno)
+            # Many tests can cover the same lines of a dependency. Share immutable
+            # sets within this file, without keeping a cache across files or batches.
+            by_context = defaultdict(list)
+            for lineno, contexts in cov_data.contexts_by_lineno(file).items():
+                if contexts:
                     files_lines.setdefault(file, set()).add(lineno)
+                for context in contexts:
+                    by_context[context].append(lineno)
+
+            shared = {}
+            for context, lines in by_context.items():
+                dependencies = nodes_files_lines.setdefault(context, {})
+                if relfilename in dependencies:  # paths can normalize to the same name
+                    lines.extend(dependencies[relfilename])
+                covered = frozenset(lines)
+                dependencies[relfilename] = shared.setdefault(covered, covered)
         nodes_files_lines.pop(dont_include, None)
         self.batched_test_names.discard(dont_include)
         nodes_files_lines.pop("", None)
@@ -1136,7 +1144,9 @@ class TestmonCollector:
                 nodes_files_lines[test_name].setdefault(home_file(test_name), {1})
             own = self._own_lines.pop(test_name, None)
             if own:
-                nodes_files_lines[test_name].setdefault(own[0], set()).add(own[1])
+                filename, line = own
+                dependencies = nodes_files_lines[test_name]
+                dependencies[filename] = dependencies.get(filename, set()) | {line}
         return nodes_files_lines, files_lines
 
     def close(self):
