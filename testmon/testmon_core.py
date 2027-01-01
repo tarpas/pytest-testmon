@@ -48,6 +48,7 @@ from testmon.stores import (  # pylint: disable=unused-import
     REMOTE_ERRORS,
     CallsStore,
     NotSupported,
+    unmatched_file,
     Question,
     RemoteStore,
     collect_mhashes,  # noqa: F401 (these three: imported from here by tests and tools)
@@ -58,7 +59,8 @@ from testmon.stores import (  # pylint: disable=unused-import
 
 # Bump when results from an earlier collector can lack a required dependency.
 # 2: name blocks. A test depends on the blocks of the names it reads, also in other modules.
-FINGERPRINT_VERSION = 2
+# 3: files changed during collection may have results for code that never ran.
+FINGERPRINT_VERSION = 3
 
 TEST_BATCH_SIZE = 250
 
@@ -315,6 +317,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
     ):
         self.rootdir = rootdir
         self.source_tree = SourceTree(rootdir=self.rootdir)
+        self.changed_during_collection = set()
 
         if database:
             self.db = RemoteDB(database)  # pylint: disable=invalid-name
@@ -604,6 +607,8 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes,too-many-publ
             checksums.setdefault(file, set()).update(found)
 
     def _record(self, filename, checksums):
+        if filename in self.changed_during_collection:
+            return unmatched_file(filename)
         module = self.source_tree.get_file(filename)
         return {
             "filename": filename,

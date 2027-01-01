@@ -89,19 +89,20 @@ def is_python_file(file_path):
     return file_path[-3:] == ".py"
 
 
+def unmatched_file(filename):
+    """A dependency that forces a rerun regardless of the next file contents."""
+    return {
+        "filename": filename,
+        "method_checksums": methods_to_checksums(["0match"]),
+        "mtime": None,
+        "fsha": None,
+    }
+
+
 def not_run_yet(test_names):
     """Records for tests without a result: their fingerprint matches no file, so they run."""
     return {
-        test_name: {
-            "deps": (
-                {
-                    "filename": home_file(test_name),
-                    "method_checksums": methods_to_checksums(["0match"]),
-                    "mtime": None,
-                    "fsha": None,
-                },
-            )
-        }
+        test_name: {"deps": (unmatched_file(home_file(test_name)),)}
         for test_name in test_names
         if is_python_file(home_file(test_name))
     }
