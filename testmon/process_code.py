@@ -493,10 +493,16 @@ class Module:  # pylint: disable=too-many-instance-attributes
                 self.import_aliases.setdefault(alias, []).append((module, level, name))
 
     def _dump_fields(self, node, end, scope, named=False):
-        fields = (
-            self.dump_and_block(value, end, scope, named)
-            for _, value in ast.iter_fields(node)
-        )
+        fields = []
+        previous_list = False
+        for _, value in ast.iter_fields(node):
+            text = self.dump_and_block(value, end, scope, named)
+            # Adjacent nonempty lists otherwise lose their boundary (e.g. if/else).
+            current_list = isinstance(value, list) and bool(text)
+            if previous_list and current_list:
+                text = f"[{text}]"
+            fields.append(text)
+            previous_list = current_list
         return f"{node.__class__.__name__}({', '.join(fields)})"
 
     def _left_in_scope(self, node, named):
