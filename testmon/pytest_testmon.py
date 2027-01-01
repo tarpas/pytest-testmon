@@ -459,7 +459,13 @@ class TestmonCollect:
             result.get_result().testmon_name = name_of(item)
         if call.when == "teardown":
             report = result.get_result()
-            report.nodes_files_lines = self.testmon.get_batch_coverage_data()
+            # With -x/--maxfail the next item may never run. Pytest has counted
+            # setup and call failures, but has not seen this teardown report yet.
+            force = bool(
+                item.session.shouldfail
+                or (report.failed and item.config.option.maxfail)
+            )
+            report.nodes_files_lines = self.testmon.get_batch_coverage_data(force=force)
             report.nodes_imports = self.testmon.nodes_imports(report.nodes_files_lines)
             report.module_index = self.testmon.module_index(report.nodes_files_lines)
             result.force_result(
