@@ -123,8 +123,9 @@ def git_current_branch(path=None):
     try:
         with open(git_head_file, "r", encoding="utf8") as head_file:
             head_content = head_file.read().strip()
-        if head_content.startswith("ref:"):
-            return head_content.split("/")[-1]  # e.g. ref: refs/heads/master
+        if head_content.startswith("ref: refs/heads/"):
+            # Branch names may contain slashes, e.g. ref: refs/heads/feature/foo
+            return head_content[len("ref: refs/heads/") :]
     except FileNotFoundError:
         pass
     return None
